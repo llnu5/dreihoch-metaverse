@@ -218,11 +218,99 @@ async function loadRhinoGLB(url, has2d) {
       const ds = new DecompressionStream('gzip'); const w = ds.writable.getWriter(); w.write(new Uint8Array(buf)); w.close();
       buf = await new Response(ds.readable).arrayBuffer();
     }
-    gltfLoader.parse(buf, '', (gltf) => processRhinoGLB(gltf.scene, has2d), (e) => { console.error(e); loadError('Could not load GLB model.'); });
+    gltfLoader.parse(buf, '', async (gltf) => {
+      try {
+        const info = gltf.scene.userData && gltf.scene.userData.dreihoch;
+        if (info && info.baked) {
+          bakedInfo = info; await applyBakedLightmaps(gltf);
+          if (info.world) { try { bakedWorld = await loadBakedWorld(gltf, info.world); } catch (e) { console.warn('[baked] world panorama failed', e); } }
+        }
+        processRhinoGLB(gltf.scene, has2d);
+      } catch (e) { console.error(e); loadError('Could not process model: ' + e.message); }
+    }, (e) => { console.error(e); loadError('Could not load GLB model.'); });
   } catch (e) { loadError('Could not load model: ' + e.message); }
+}
+
+// ---------------------------------------------------------------------------
+//  Gebackene Projekte (Blender-Plugin): Licht steckt als Lightmap im GLB
+//  (material.extras.lm = { tex, uv, scale }). Die Lightmap liefert NUR diffuse
+//  Bestrahlung; Glanz/Spiegelung bleibt Echtzeit -> Metall bleibt Metall.
+// ---------------------------------------------------------------------------
+let bakedInfo = null;
+let bakedWorld = null;       // Blender-Welt (HDRI/Himmel) als HDR-Equirect -> Hintergrund + Spiegelungen
+// Panorama ist log-kodiert im GLB (wie die Lightmap) -> hier zu einer HDR-Textur dekodieren
+async function loadBakedWorld(gltf, w) {
+  const t = await gltf.parser.getDependency('texture', w.tex);
+  const im = t.image, W = im.width, H = im.height;
+  const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
+  const g = cv.getContext('2d', { willReadFrequently: true }); g.drawImage(im, 0, 0);
+  const px = g.getImageData(0, 0, W, H).data;
+  const c = w.c || 256, n = Math.log2(1 + c * (w.k || 16));
+  const lut = new Uint16Array(256);
+  for (let i = 0; i < 256; i++) lut[i] = THREE.DataUtils.toHalfFloat((Math.pow(2, (i / 255) * n) - 1) / c);
+  const one = THREE.DataUtils.toHalfFloat(1), out = new Uint16Array(W * H * 4);
+  for (let y = 0; y < H; y++) {                       // Zeilen spiegeln: DataTexture beginnt unten
+    const src = (H - 1 - y) * W * 4, dst = y * W * 4;
+    for (let x = 0; x < W * 4; x += 4) { out[dst + x] = lut[px[src + x]]; out[dst + x + 1] = lut[px[src + x + 1]]; out[dst + x + 2] = lut[px[src + x + 2]]; out[dst + x + 3] = one; }
+  }
+  const tex = new THREE.DataTexture(out, W, H, THREE.RGBAFormat, THREE.HalfFloatType);
+  tex.mapping = THREE.EquirectangularReflectionMapping; tex.colorSpace = THREE.LinearSRGBColorSpace;
+  tex.minFilter = THREE.LinearFilter; tex.magFilter = THREE.LinearFilter; tex.wrapS = THREE.RepeatWrapping; tex.needsUpdate = true;
+  return tex;
+}
+// Diffuses Umgebungslicht (IBL) abschalten - das steckt schon in der Lightmap. Spiegelung bleibt.
+const BAKED_LIGHT_CHUNK = THREE.ShaderChunk.lights_fragment_maps.replace('iblIrradiance += getIBLIrradiance( geometryNormal );', '');
+function patchBakedMaterial(m, lm) {
+  // Lightmap ist log-kodiert (HDR in 8 Bit): L = (2^(y * log2(1 + C*K)) - 1) / C
+  const c = (lm.c || 256).toFixed(1), n = Math.log2(1 + (lm.c || 256) * (lm.k || 16)).toFixed(6);
+  const chunk = lm.enc === 'log'
+    ? BAKED_LIGHT_CHUNK.replace('vec3 lightMapIrradiance = lightMapTexel.rgb * lightMapIntensity;',
+        `vec3 lightMapIrradiance = ( exp2( lightMapTexel.rgb * ${n} ) - 1.0 ) / ${c} * lightMapIntensity;`)
+    : BAKED_LIGHT_CHUNK;
+  m.onBeforeCompile = (sh) => { sh.fragmentShader = sh.fragmentShader.replace('#include <lights_fragment_maps>', chunk); };
+  m.customProgramCacheKey = () => 'dh-baked-' + (lm.enc || 'srgb') + c + n;
+  m.needsUpdate = true;
+}
+// Dichte Kleinteile: Licht steckt pro Vertex in COLOR_0 (HDR, E/pi) statt in der Lightmap.
+function patchVertexLit(m) {
+  m.vertexColors = true;
+  m.onBeforeCompile = (sh) => {
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <color_fragment>', '')                         // Vertexfarbe ist LICHT, nicht Materialfarbe
+      .replace('#include <lights_fragment_maps>', BAKED_LIGHT_CHUNK + '\n#ifdef USE_COLOR\n\tirradiance += vColor.rgb * PI;\n#endif\n');
+  };
+  m.customProgramCacheKey = () => 'dh-baked-vertex';
+  m.needsUpdate = true;
+}
+async function applyBakedLightmaps(gltf) {
+  if (subEl) subEl.textContent = 'Preparing baked lighting …';
+  const cache = new Map(); const jobs = []; const seen = new Set();
+  gltf.scene.traverse((o) => {
+    if (!o.isMesh) return;
+    (Array.isArray(o.material) ? o.material : [o.material]).forEach((m) => {
+      if (!m || seen.has(m)) return; seen.add(m);
+      const lm = m.userData && m.userData.lm;
+      if (m.userData && m.userData.vl) { patchVertexLit(m); return; }
+      if (!lm) return;
+      jobs.push((async () => {
+        const key = lm.tex + ':' + (lm.uv || 0);
+        if (!cache.has(key)) cache.set(key, gltf.parser.getDependency('texture', lm.tex).then((t) => {
+          const c = t.clone(); c.channel = lm.uv || 0; c.colorSpace = lm.enc === 'log' ? THREE.NoColorSpace : THREE.SRGBColorSpace;
+          c.generateMipmaps = false; c.minFilter = THREE.LinearFilter; c.magFilter = THREE.LinearFilter; c.needsUpdate = true;
+          return c;
+        }));
+        m.lightMap = await cache.get(key);
+        // Lightmap = Cycles "Diffuse Direct+Indirect" (= E/pi) -> zurueck auf Bestrahlung
+        m.lightMapIntensity = (lm.enc === 'log' ? 1 : (lm.scale || 1)) * Math.PI;
+        patchBakedMaterial(m, lm);
+      })());
+    });
+  });
+  await Promise.all(jobs);
 }
 function processRhinoGLB(root, has2d) {
   const glassMat = new THREE.MeshPhysicalMaterial({ color: 0xbfe0ee, metalness: 0, roughness: 0.06, transmission: 0.0, transparent: true, opacity: 0.26, side: THREE.DoubleSide, depthWrite: false });
+  if (bakedInfo) patchBakedMaterial(glassMat, {});     // gebacken: Glas nur spiegeln, kein diffuses Umgebungslicht
   const sc = [], cd = [];
   root.traverse((o) => {
     if (!o.isMesh) return;
@@ -419,6 +507,14 @@ function showNoProject() {
 
 function startLoad() {
   const pid = window.PROJECT_ID;
+  // Entwickler-Test: lokales GLB direkt laden (nur auf localhost), z. B. ?local=_local/model.glb
+  const localFile = new URLSearchParams(location.search).get('local');
+  if (!pid && localFile && /^(localhost|127\.0\.0\.1)$/.test(location.hostname) && /^[\w./-]+\.glb(\.gz)?$/.test(localFile) && !localFile.includes('..')) {
+    projectData = { name: 'Local test', type: 'rhino', settings: {} };
+    document.title = 'Local test · 3D Walkthrough';
+    loadRhino('./' + localFile + '?t=' + Date.now(), false);
+    return;
+  }
   if (!pid) { showNoProject(); return; }   // no default model anymore
   fetch(`${window.SUPABASE_URL}/rest/v1/projects?id=eq.${pid}&select=*`, {
     headers: { apikey: window.SUPABASE_ANON_KEY, Authorization: 'Bearer ' + window.SUPABASE_ANON_KEY },
@@ -695,6 +791,8 @@ window.viewer = {
   addFrameCallback: (fn) => { frameCallbacks.push(fn); },
   setFrameCallback: (fn) => { frameCallbacks.push(fn); }, // additiv (Rückwärtskompatibilität)
   isLit: () => litModel,
+  isBaked: () => bakedInfo,
+  getBakedWorld: () => bakedWorld,                         // HDR-Equirect der Blender-Welt oder null                                // gebackenes Blender-Projekt (Lightmaps) oder null
   getBounds: () => ({ center: modelCenter.clone(), radius: modelRadius, box: modelBox.clone() }),
   getProject: () => projectData,
   getScanMode: () => scanViewMode,                         // null | 'cad' | 'scan' (für Annotations-Filter)

@@ -56,6 +56,43 @@ let sun, hemi, sky, ground, amb;
 let pmrem = null, envScene = null, envSky = null, envRT = null, roomEnvRT = null;
 let composer = null;
 let cfg = defaults();
+// Gebackenes Blender-Projekt: Licht steckt in Lightmaps -> keine Echtzeit-Lichter/Schatten,
+// Spiegelungen kommen aus einer Reflection-Probe der gebackenen Szene selbst.
+let baked = null;
+let probeRT = null, probeCube = null, probeCam = null, probeAt = 0;
+const probePos = new THREE.Vector3();
+function bakedDefaults() {
+  const d = defaults(); const p = d.post;
+  p.shadows = false; p.ambient = 0; p.ao.on = false; p.ibl = true; p.iblIntensity = 1;
+  p.tone.mapping = (baked && /agx/i.test(baked.view_transform || '')) ? 'agx' : 'aces';
+  p.tone.exposure = Math.max(0.1, Math.min(2, Math.pow(2, (baked && baked.exposure) || 0)));
+  return d;
+}
+function captureProbe(pos) {
+  if (!pmrem || !baked) return;
+  if (!probeCube) {
+    probeCube = new THREE.WebGLCubeRenderTarget(256, { type: THREE.HalfFloatType });
+    probeCam = new THREE.CubeCamera(0.05, Math.max(500, bounds.radius * 40), probeCube);
+  }
+  // Der three.js-Himmel ist als Lichtquelle viel zu grell -> fuer die Probe neutral ersetzen
+  // (mit Blender-Welt-Panorama als Hintergrund ist das nicht noetig).
+  const skyWas = sky ? sky.visible : false, bgWas = scene.background, old = probeRT;
+  if (sky && sky.visible) { sky.visible = false; scene.background = new THREE.Color(0.8, 0.9, 1.0); }
+  probeCam.position.copy(pos);
+  // Durchgang 1 OHNE Umgebung: nur gebackenes Licht + Emission + Welt. Wuerde man mit der alten
+  // Umgebung aufnehmen, schaukeln sich Spiegelungen auf (z. B. Aussenhimmel landet im Innenraum).
+  scene.environment = null;
+  probeCam.update(renderer, scene);
+  const first = pmrem.fromCubemap(probeCube.texture);
+  // Durchgang 2: Spiegelungen sehen die Spiegelung aus Durchgang 1
+  scene.environment = first.texture;
+  probeCam.update(renderer, scene);
+  probeRT = pmrem.fromCubemap(probeCube.texture);
+  scene.environment = probeRT.texture;
+  first.dispose(); if (old) old.dispose();
+  if (sky) sky.visible = skyWas; scene.background = bgWas;
+  probePos.copy(pos); probeAt = performance.now();
+}
 
 // ---------------------------------------------------------------------------
 //  Styles
@@ -201,7 +238,8 @@ function applySun() {
   sun.position.copy(c).add(dir.clone().multiplyScalar(r * 3));
   sun.target.position.copy(c);
   const e = Math.max(0, Math.min(1, elev / (62 * DEG)));
-  if (isDay) {
+  if (baked) { sun.intensity = 0; hemi.intensity = 0; }
+  else if (isDay) {
     sun.intensity = 0.5 + e * 2.6;
     sun.color.setHSL(0.09 + e * 0.04, 0.55 - e * 0.3, 0.55 + e * 0.15);
     hemi.intensity = 0.5 + e * 0.7; hemi.color.set(0xdfeaff); hemi.groundColor.set(0x9a8f80);
@@ -220,6 +258,10 @@ function applySun() {
 // ---------------------------------------------------------------------------
 function applyShadows() {
   const p = cfg.post;
+  if (baked) {                                    // Schatten sind gebacken
+    renderer.shadowMap.enabled = false; if (sun) sun.castShadow = false; if (ground) ground.visible = false;
+    return;
+  }
   renderer.shadowMap.enabled = p.shadows;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   if (sun) {
@@ -289,7 +331,7 @@ function buildComposer() {
   viewer.setRenderHook(() => composer.render());
 }
 
-function applyAmbient() { if (amb) amb.intensity = cfg.post.ambient; }
+function applyAmbient() { if (amb) amb.intensity = baked ? 0 : cfg.post.ambient; }
 
 // IBL: Umgebungskarte aus dem aktuellen Himmel erzeugen -> Reflexionen + Fülllicht
 function buildReflectionEnv() {
@@ -319,6 +361,7 @@ function updateEnvironment() {
   if (!pmrem) return;
   // Reflexionsquelle ist IMMER die neutrale Studio-Umgebung (unabhängig von der Tageszeit).
   // So wird Metall nie schwarz und sieht konsistent aus, statt den grellen Himmel zu spiegeln.
+  if (baked && probeRT) { scene.environment = probeRT.texture; return; }
   scene.environment = roomEnvRT ? roomEnvRT.texture : null;
 }
 function applyEnvIntensity() {
@@ -328,6 +371,7 @@ function applyEnvIntensity() {
     if (!o.isMesh) return;
     (Array.isArray(o.material) ? o.material : [o.material]).forEach((mat) => {
       if (!mat || !('envMapIntensity' in mat)) return;
+      if (baked) { mat.envMapIntensity = cfg.post.ibl ? cfg.post.iblIntensity : 0; return; }   // echte Raum-Spiegelung
       const metalness = ('metalness' in mat && typeof mat.metalness === 'number') ? mat.metalness : 0;
       // Metall reflektiert die helle Studio-Umgebung VOLL und unabhängig vom Regler
       // (sonst schwarz/ausgebrannt). Matte Flächen: nur dezenter Glanz über den Regler.
@@ -408,6 +452,12 @@ function wireUI() {
   panel.querySelectorAll('input[type=range], select').forEach((el) => el.addEventListener('input', onChange));
   // Toggles
   panel.querySelectorAll('.dl-tog').forEach((t) => t.addEventListener('click', () => { t.classList.toggle('on'); onChange(); }));
+  if (baked) {                                    // gebacken: Sonne/Schatten gibt es nicht, IBL = Spiegelungen
+    $('dl-time').closest('.dl-sec').style.display = 'none';
+    $('dl-shadows-tog').style.display = 'none'; $('dl-shadows-tog').nextElementSibling.style.display = 'none';
+    $('dl-ibl-tog').firstElementChild.textContent = 'Reflections';
+    panel.querySelector('#dl-hd h2').textContent = '✨ Baked Light & Post';
+  }
   // Presets
   panel.querySelectorAll('#dl-preset button').forEach((b) => b.addEventListener('click', () => preset(b.dataset.q)));
   $('dl-save').addEventListener('click', () => autosave(true));
@@ -465,7 +515,9 @@ function start() {
   // gespeicherte Einstellungen laden (für alle gleich)
   const proj = viewer.getProject && viewer.getProject();
   const s = (proj && proj.settings) || {};
-  cfg = defaults();
+  baked = (viewer.isBaked && viewer.isBaked()) || null;
+  cfg = (baked && !(s.post && s.post.baked)) ? bakedDefaults() : defaults();
+  if (baked) { cfg.post.baked = true; if (s.post && !s.post.baked) delete s.post; }   // alte Rhino-Lichtwerte nicht uebernehmen
   if (typeof s.time === 'number') cfg.time = s.time;
   if (typeof s.north === 'number') cfg.north = s.north;
   if (s.post && typeof s.post === 'object') cfg.post = Object.assign(defaults().post, s.post, {
@@ -481,6 +533,16 @@ function start() {
   wireUI();
   writeInputs();
   applyAll();
+  if (baked) {
+    const world = viewer.getBakedWorld && viewer.getBakedWorld();
+    if (world) { sky.visible = false; scene.background = world; }    // draussen = Blender-Welt (HDRI/Himmel)
+    // Reflection-Probe an der Kamera aufnehmen und beim Laufen nachziehen
+    captureProbe(camera.position); applyEnvIntensity();
+    viewer.addFrameCallback(() => {
+      if (performance.now() - probeAt < 500) return;
+      if (camera.position.distanceTo(probePos) > 2.0) captureProbe(camera.position);
+    });
+  }
   window.addEventListener('resize', () => { if (composer) { composer.setPixelRatio(renderer.getPixelRatio()); composer.setSize(window.innerWidth, window.innerHeight); } });
 
   // Scan/CAD-Switch (main.js): Scan = flach/unlit auf weiß, kein Post. CAD = normal gerendert.

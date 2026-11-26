@@ -5,3 +5,5 @@ Thumbs.db
 .DS_Store
 node_modules/
 model_raw.glb
+_local/
+__pycache__/
