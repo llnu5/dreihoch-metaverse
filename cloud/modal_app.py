@@ -154,6 +154,21 @@ def api():
     def health():
         return {'ok': True, 'blender': BLENDER_VERSION, 'gpu': GPU}
 
+    @web.get('/billing')
+    def billing(x_dh_token: str = Header(default='')):
+        """Kosten des laufenden Monats fuer das Panel im Blender-Addon. Modal liefert die
+        verbrauchten Betraege, aber KEIN Restguthaben - das steht nur im Dashboard."""
+        check(x_dh_token)
+        out = {'ok': True, 'gpu': GPU, 'blender': BLENDER_VERSION}
+        try:
+            s = modal.Workspace.from_context().billing.summary()
+            adj = {str(k).lower(): float(v) for k, v in s.adjustments.items()}
+            out.update(metered=float(s.metered_cost), billed=float(s.billed_cost),
+                       credits_used=abs(sum(v for k, v in adj.items() if 'credit' in k)))
+        except Exception as e:
+            out.update(ok=False, error=str(e)[:200])
+        return out
+
     @web.post('/start')
     def start(job: dict, x_dh_token: str = Header(default='')):
         check(x_dh_token)

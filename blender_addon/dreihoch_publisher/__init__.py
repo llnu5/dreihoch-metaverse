@@ -11,7 +11,7 @@ Der Bake laeuft in einem HINTERGRUND-Blender auf einer Kopie der Datei
 bl_info = {
     "name": "Dreihoch Metaverse Publisher",
     "author": "Dreihoch",
-    "version": (0, 2, 0),
+    "version": (0, 3, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N) > Dreihoch",
     "description": "Bake lighting with Cycles and publish the scene to the Dreihoch Metaverse web viewer",
@@ -22,7 +22,7 @@ import bpy, os, json, uuid, time, threading, subprocess, tempfile, shutil
 import urllib.request, urllib.error, urllib.parse, http.client
 from bpy.props import StringProperty, EnumProperty, PointerProperty, BoolProperty
 
-ADDON_VERSION = '0.2'   # bei jeder Aenderung erhoehen -> im Panel sichtbar
+ADDON_VERSION = '0.3'   # bei jeder Aenderung erhoehen -> im Panel sichtbar
 
 SUPABASE_URL = 'https://static.63.89.13.49.clients.your-server.de'   # self-hosted (Hetzner / dreihoch-ops)
 SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoiYW5vbiIsImlzcyI6InN1cGFiYXNlIiwiaWF0IjoxNzkyNDA2NDM4LCJleHAiOjE5NTAwODY0Mzh9.Muyz13I6F-ZRs3Waez3lGAEqtBjM41QZhumgr5A-CSY'
@@ -141,6 +141,33 @@ def cloud_request(base, token, path, method='GET', body=None, timeout=90):
         return None, str(e)
 
 
+MODAL_USAGE_URL = 'https://modal.com/settings/usage'      # Verbrauch, Guthaben, Aufladen, Budget
+CLOUD_INFO = {'data': None, 'error': '', 'at': 0.0, 'busy': False}
+
+
+def refresh_cloud_info(force=False):
+    """Monatskosten bei Modal im Hintergrund holen (nie in draw() blockieren)."""
+    base, token = cloud_settings()
+    if not (base and token) or CLOUD_INFO['busy']: return
+    if not force and time.time() - CLOUD_INFO['at'] < 300: return
+    CLOUD_INFO['busy'] = True
+
+    def work():
+        try:
+            d, err = cloud_request(base, token, '/billing', timeout=60)
+            if err: CLOUD_INFO['error'] = err
+            else: CLOUD_INFO['data'] = d; CLOUD_INFO['error'] = '' if d.get('ok') else (d.get('error') or 'no billing data')
+        finally:
+            CLOUD_INFO['at'] = time.time(); CLOUD_INFO['busy'] = False
+            try: bpy.app.timers.register(lambda: (_redraw(), None)[1], first_interval=0.1)
+            except Exception: pass
+    threading.Thread(target=work, daemon=True).start()
+
+
+def _on_device_change(self, context):
+    if self.device == 'CLOUD': refresh_cloud_info()
+
+
 # --------------------------------------------------------------------------- Kamera
 
 def capture_camera(context):
@@ -189,7 +216,7 @@ class DH_Props(bpy.types.PropertyGroup):
         ('HIGH', 'High (4x 4K)', 'Client presentation - needs a GPU'),
         ('ULTRA', 'Ultra (8x 4K)', 'Maximum detail - needs a strong GPU'),
     ])
-    device: EnumProperty(name='Device', default='CPU', items=[
+    device: EnumProperty(name='Device', default='CPU', update=_on_device_change, items=[
         ('CPU', 'CPU', 'Bake on the processor'),
         ('GPU', 'GPU', 'Bake on the graphics card of this computer'),
         ('CLOUD', 'Cloud GPU', 'Upload the scene and bake on a rented GPU (billed per second). Blender stays free'),
@@ -435,6 +462,7 @@ class DH_OT_publish(bpy.types.Operator):
         _redraw()
         if JOB['state'] in ('bake', 'upload'): return {'PASS_THROUGH'}
         context.window_manager.event_timer_remove(self._timer); self._timer = None
+        if JOB.get('where') == 'cloud': refresh_cloud_info(force=True)
         if JOB['state'] == 'done':
             s = context.scene.dreihoch
             s.project_id = JOB['pid']; s.project_name = JOB['name']; s.last_url = JOB['url']
@@ -461,6 +489,15 @@ class DH_OT_cancel(bpy.types.Operator):
         if p is not None:
             try: p.terminate()
             except Exception: pass
+        return {'FINISHED'}
+
+
+class DH_OT_cloud_refresh(bpy.types.Operator):
+    bl_idname = 'dreihoch.cloud_refresh'; bl_label = 'Refresh cloud costs'
+    bl_description = 'Load this month\'s Modal costs again'
+
+    def execute(self, context):
+        refresh_cloud_info(force=True)
         return {'FINISHED'}
 
 
@@ -513,6 +550,23 @@ class DH_PT_panel(bpy.types.Panel):
             w = box.column(align=True); w.alert = True
             w.label(text='Cloud bake is not set up yet', icon='ERROR')
             w.label(text='Preferences > Add-ons > Dreihoch')
+        elif s.device == 'CLOUD':
+            # Hinweis: Modal liefert per API nur den Verbrauch, kein Restguthaben -> Link ins Dashboard
+            cb = lay.box(); d = CLOUD_INFO['data'] or {}
+            hr = cb.row(align=True)
+            hr.label(text='Baked on Modal' + ('  -  ' + d['gpu'] if d.get('gpu') else ''), icon='WORLD')
+            hr.operator('dreihoch.cloud_refresh', text='', icon='FILE_REFRESH')
+            c2 = cb.column(align=True); c2.scale_y = 0.85
+            if CLOUD_INFO['busy'] and not d:
+                c2.label(text='Loading costs ...')
+            elif d.get('ok'):
+                c2.label(text='This month:  $%.2f used' % d.get('metered', 0.0))
+                c2.label(text='From credits $%.2f  -  billed $%.2f' % (d.get('credits_used', 0.0), d.get('billed', 0.0)))
+            elif CLOUD_INFO['error']:
+                c2.label(text='Costs not available', icon='ERROR')
+            else:
+                c2.label(text='Costs not loaded yet')
+            cb.operator('wm.url_open', text='Balance & top up', icon='URL').url = MODAL_USAGE_URL
 
         if running:
             col = lay.column(align=True)
@@ -551,7 +605,7 @@ def _wrap(text, n):
     return out[:6]
 
 
-CLASSES = (DH_Preferences, DH_Props, DH_OT_refresh, DH_OT_publish, DH_OT_cancel, DH_OT_unlink, DH_PT_panel)
+CLASSES = (DH_Preferences, DH_Props, DH_OT_refresh, DH_OT_publish, DH_OT_cancel, DH_OT_cloud_refresh, DH_OT_unlink, DH_PT_panel)
 
 
 def _load_projects_async():
