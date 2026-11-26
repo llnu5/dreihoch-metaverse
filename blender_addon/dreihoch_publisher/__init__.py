@@ -11,7 +11,7 @@ Der Bake laeuft in einem HINTERGRUND-Blender auf einer Kopie der Datei
 bl_info = {
     "name": "Dreihoch Metaverse Publisher",
     "author": "Dreihoch",
-    "version": (0, 3, 0),
+    "version": (0, 3, 1),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N) > Dreihoch",
     "description": "Bake lighting with Cycles and publish the scene to the Dreihoch Metaverse web viewer",
@@ -22,7 +22,7 @@ import bpy, os, json, uuid, time, threading, subprocess, tempfile, shutil
 import urllib.request, urllib.error, urllib.parse, http.client
 from bpy.props import StringProperty, EnumProperty, PointerProperty, BoolProperty
 
-ADDON_VERSION = '0.3'   # bei jeder Aenderung erhoehen -> im Panel sichtbar
+ADDON_VERSION = '0.3.1'   # bei jeder Aenderung erhoehen -> im Panel sichtbar
 
 SUPABASE_URL = 'https://static.63.89.13.49.clients.your-server.de'   # self-hosted (Hetzner / dreihoch-ops)
 SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoiYW5vbiIsImlzcyI6InN1cGFiYXNlIiwiaWF0IjoxNzkyNDA2NDM4LCJleHAiOjE5NTAwODY0Mzh9.Muyz13I6F-ZRs3Waez3lGAEqtBjM41QZhumgr5A-CSY'
@@ -119,12 +119,25 @@ def storage_upload_file(path, filepath, content_type, on_progress, should_cancel
 # Cloud-Bake (Modal, siehe cloud/modal_app.py): Szene hochladen, auf gemieteter GPU backen lassen.
 # URL + Token stehen in den Addon-Einstellungen (nicht im Code - das Repo ist oeffentlich).
 
+CLOUD_FILE = os.path.join(os.path.expanduser('~'), '.dreihoch_cloud.json')
+
+
 def cloud_settings():
+    """URL + Token: zuerst Addon-Einstellungen, sonst ~/.dreihoch_cloud.json. Die Datei ist die
+    Absicherung, weil Blender die Einstellungen eines Addons beim Deaktivieren/Aktualisieren loescht."""
+    url = tok = ''
     try:
         pr = bpy.context.preferences.addons[__name__].preferences
-        return (pr.cloud_url or '').strip().rstrip('/'), (pr.cloud_token or '').strip()
+        url, tok = (pr.cloud_url or '').strip().rstrip('/'), (pr.cloud_token or '').strip()
     except Exception:
-        return '', ''
+        pass
+    if not (url and tok):
+        try:
+            d = json.load(open(CLOUD_FILE, 'r', encoding='utf-8'))
+            url = url or (d.get('url') or '').strip().rstrip('/'); tok = tok or (d.get('token') or '').strip()
+        except Exception:
+            pass
+    return url, tok
 
 
 def cloud_request(base, token, path, method='GET', body=None, timeout=90):
