@@ -11,7 +11,7 @@ Der Bake laeuft in einem HINTERGRUND-Blender auf einer Kopie der Datei
 bl_info = {
     "name": "Dreihoch Metaverse Publisher",
     "author": "Dreihoch",
-    "version": (0, 1, 0),
+    "version": (0, 2, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N) > Dreihoch",
     "description": "Bake lighting with Cycles and publish the scene to the Dreihoch Metaverse web viewer",
@@ -19,10 +19,10 @@ bl_info = {
 }
 
 import bpy, os, json, uuid, time, threading, subprocess, tempfile, shutil
-import urllib.request, urllib.error
+import urllib.request, urllib.error, urllib.parse, http.client
 from bpy.props import StringProperty, EnumProperty, PointerProperty, BoolProperty
 
-ADDON_VERSION = '0.1'   # bei jeder Aenderung erhoehen -> im Panel sichtbar
+ADDON_VERSION = '0.2'   # bei jeder Aenderung erhoehen -> im Panel sichtbar
 
 SUPABASE_URL = 'https://static.63.89.13.49.clients.your-server.de'   # self-hosted (Hetzner / dreihoch-ops)
 SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoiYW5vbiIsImlzcyI6InN1cGFiYXNlIiwiaWF0IjoxNzkyNDA2NDM4LCJleHAiOjE5NTAwODY0Mzh9.Muyz13I6F-ZRs3Waez3lGAEqtBjM41QZhumgr5A-CSY'
@@ -45,7 +45,7 @@ NEW_ID = '__new__'
 _projects = []          # Cache der Server-Projekte
 _enum_items = []        # Referenzen halten (Blender braucht stabile Strings)
 JOB = {'state': 'idle', 'pct': 0.0, 'msg': '', 'proc': None, 'url': '', 'error': '', 'mb': 0.0,
-       'pid': '', 'name': '', 'stats': None, 'cancel': False, 'work': '', 't0': 0.0}
+       'pid': '', 'name': '', 'stats': None, 'cancel': False, 'work': '', 't0': 0.0, 'where': 'local'}
 
 
 # ------------------------------------------------------------------------------ HTTP
@@ -81,6 +81,64 @@ def upsert_project(row):
     _, err = _request(REST_BASE + '/projects?on_conflict=id', 'POST', json.dumps(row).encode('utf-8'),
                       {'Content-Type': 'application/json', 'Prefer': 'resolution=merge-duplicates,return=minimal'}, timeout=60)
     return err
+
+
+def storage_delete(path):
+    _, err = _request(STORAGE_BASE + '/models/' + path, 'DELETE', timeout=60)
+    return err
+
+
+def storage_upload_file(path, filepath, content_type, on_progress, should_cancel):
+    """Grosse Datei in Stuecken hochladen -> Fortschritt sichtbar, abbrechbar."""
+    u = urllib.parse.urlparse(STORAGE_BASE + '/models/' + path)
+    size = os.path.getsize(filepath)
+    conn = http.client.HTTPSConnection(u.netloc, timeout=900)
+    try:
+        conn.putrequest('POST', u.path)
+        for k, v in (('apikey', SUPABASE_KEY), ('Authorization', 'Bearer ' + SUPABASE_KEY), ('x-upsert', 'true'),
+                     ('Content-Type', content_type), ('Content-Length', str(size))):
+            conn.putheader(k, v)
+        conn.endheaders()
+        sent = 0
+        with open(filepath, 'rb') as f:
+            while True:
+                chunk = f.read(1 << 20)
+                if not chunk: break
+                if should_cancel(): return 'cancelled'
+                conn.send(chunk); sent += len(chunk); on_progress(sent, size)
+        resp = conn.getresponse(); body = resp.read()
+        if resp.status >= 300: return '%s %s' % (resp.status, body.decode('utf-8', 'replace')[:300])
+        return None
+    except Exception as e:
+        return str(e)
+    finally:
+        conn.close()
+
+
+# ----------------------------------------------------------------------------- Cloud
+# Cloud-Bake (Modal, siehe cloud/modal_app.py): Szene hochladen, auf gemieteter GPU backen lassen.
+# URL + Token stehen in den Addon-Einstellungen (nicht im Code - das Repo ist oeffentlich).
+
+def cloud_settings():
+    try:
+        pr = bpy.context.preferences.addons[__name__].preferences
+        return (pr.cloud_url or '').strip().rstrip('/'), (pr.cloud_token or '').strip()
+    except Exception:
+        return '', ''
+
+
+def cloud_request(base, token, path, method='GET', body=None, timeout=90):
+    data = json.dumps(body).encode('utf-8') if body is not None else None
+    req = urllib.request.Request(base + path, data=data, method=method,
+                                 headers={'X-DH-Token': token, 'Content-Type': 'application/json'})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode('utf-8')), None
+    except urllib.error.HTTPError as e:
+        try: return None, '%s %s' % (e.code, e.read().decode('utf-8', 'replace')[:200])
+        except Exception: return None, str(e)
+    except Exception as e:
+        return None, str(e)
 
 
 # --------------------------------------------------------------------------- Kamera
@@ -133,7 +191,8 @@ class DH_Props(bpy.types.PropertyGroup):
     ])
     device: EnumProperty(name='Device', default='CPU', items=[
         ('CPU', 'CPU', 'Bake on the processor'),
-        ('GPU', 'GPU', 'Bake on the graphics card (as set in Preferences > System)'),
+        ('GPU', 'GPU', 'Bake on the graphics card of this computer'),
+        ('CLOUD', 'Cloud GPU', 'Upload the scene and bake on a rented GPU (billed per second). Blender stays free'),
     ])
     poly_budget: EnumProperty(name='Polygons', default='500000', items=[
         ('250000', '250k', ''), ('500000', '500k', ''), ('1000000', '1M', ''), ('2000000', '2M', ''), ('0', 'Unlimited', ''),
@@ -141,6 +200,17 @@ class DH_Props(bpy.types.PropertyGroup):
     project_id: StringProperty(default='')       # Verknuepfung: welches Online-Projekt gehoert zu dieser Datei
     project_name: StringProperty(default='')
     last_url: StringProperty(default='')
+
+
+class DH_Preferences(bpy.types.AddonPreferences):
+    bl_idname = __name__
+    cloud_url: StringProperty(name='Cloud bake URL', description='Address of the Dreihoch cloud bake service (Modal)', default='')
+    cloud_token: StringProperty(name='Cloud bake token', description='Access token of the cloud bake service', default='', subtype='PASSWORD')
+
+    def draw(self, context):
+        col = self.layout.column()
+        col.label(text='Cloud bake (optional): bake on a rented GPU instead of this computer')
+        col.prop(self, 'cloud_url'); col.prop(self, 'cloud_token')
 
 
 # --------------------------------------------------------------------------- Ablauf
@@ -202,6 +272,83 @@ def _run_job(cmd, cfg, row):
         except Exception: pass
 
 
+def _run_cloud_job(binary, blend, cfg, row, base, token, jid):
+    """Hintergrund-Thread: Texturen einpacken, Szene hochladen, Cloud-Bake starten und verfolgen."""
+    tmp_path = 'tmp/%s/scene.blend' % jid
+    uploaded = False
+    try:
+        # 1. externe Texturen/HDRI in die Kopie packen (die Cloud sieht Laufwerk G: nicht)
+        JOB['msg'] = 'Packing textures ...'; JOB['pct'] = 1.0
+        packed = os.path.join(JOB['work'], 'scene_packed.blend')
+        expr = ("import bpy\n"
+                "for op in (bpy.ops.file.pack_all, bpy.ops.file.pack_libraries):\n"
+                "    try: op()\n"
+                "    except Exception as e: print('pack:', e)\n"
+                "bpy.ops.wm.save_as_mainfile(filepath=%r, compress=True, copy=True)\n" % packed)
+        flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+        proc = subprocess.Popen([binary, '-b', '--factory-startup', blend, '--python-expr', expr],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=flags)
+        JOB['proc'] = proc
+        out = proc.communicate()[0].decode('utf-8', 'replace'); JOB['proc'] = None
+        if JOB['cancel']: JOB['state'] = 'cancelled'; JOB['msg'] = 'Cancelled'; return
+        if not os.path.exists(packed):
+            JOB['state'] = 'error'; JOB['error'] = 'Packing failed: ' + (out.strip().splitlines() or ['?'])[-1]; return
+        try: os.remove(blend)
+        except Exception: pass
+        size = os.path.getsize(packed); mb = size / 1048576.0
+        if mb > 500:
+            JOB['state'] = 'error'; JOB['error'] = 'Scene with textures is %.0f MB > 500 MB (server limit). Reduce texture sizes.' % mb; return
+        # 2. hochladen
+        JOB['state'] = 'upload'
+
+        def prog(sent, total):
+            JOB['pct'] = 3.0 + 17.0 * sent / max(1, total)
+            JOB['msg'] = 'Uploading scene  %d / %d MB' % (sent // 1048576, total // 1048576)
+        err = storage_upload_file(tmp_path, packed, 'application/octet-stream', prog, lambda: JOB['cancel'])
+        uploaded = True
+        if err == 'cancelled' or JOB['cancel']: JOB['state'] = 'cancelled'; JOB['msg'] = 'Cancelled'; return
+        if err: JOB['state'] = 'error'; JOB['error'] = 'Scene upload failed: ' + err; return
+        # 3. Cloud-Bake starten
+        JOB['state'] = 'bake'; JOB['pct'] = 20.0; JOB['msg'] = 'Starting cloud GPU ...'
+        _, err = cloud_request(base, token, '/start', 'POST',
+                               {'job_id': jid, 'blend_path': tmp_path, 'cfg': cfg, 'row': row,
+                                'api': {'url': SUPABASE_URL, 'key': SUPABASE_KEY}}, timeout=150)
+        if err: JOB['state'] = 'error'; JOB['error'] = 'Could not start the cloud bake: ' + err; return
+        uploaded = False                                   # ab jetzt raeumt die Cloud die Szene selbst weg
+        # 4. verfolgen
+        fails = 0
+        while True:
+            time.sleep(2.5)
+            if JOB['cancel']:
+                cloud_request(base, token, '/cancel/' + jid, 'POST'); storage_delete(tmp_path)
+                JOB['state'] = 'cancelled'; JOB['msg'] = 'Cancelled'; return
+            st, err = cloud_request(base, token, '/status/' + jid)
+            if err:
+                fails += 1
+                if fails > 40: JOB['state'] = 'error'; JOB['error'] = 'Lost connection to the cloud bake: ' + err; return
+                continue
+            fails = 0
+            state = st.get('state')
+            if state in ('queued', 'running'):
+                JOB['pct'] = 20.0 + 0.79 * float(st.get('pct') or 0.0); JOB['msg'] = st.get('msg') or ''
+            elif state == 'done':
+                JOB['stats'] = st.get('stats'); JOB['mb'] = float(st.get('mb') or 0.0)
+                JOB['url'] = VIEWER_BASE + '?p=' + row['id']
+                JOB['pct'] = 100.0; JOB['msg'] = st.get('msg') or 'Published'; JOB['state'] = 'done'; return
+            elif state == 'cancelled':
+                JOB['state'] = 'cancelled'; JOB['msg'] = 'Cancelled'; return
+            else:
+                JOB['state'] = 'error'; JOB['error'] = st.get('error') or 'Cloud bake failed'; return
+    except Exception as e:
+        JOB['state'] = 'error'; JOB['error'] = str(e)
+    finally:
+        if uploaded:
+            try: storage_delete(tmp_path)
+            except Exception: pass
+        try: shutil.rmtree(JOB['work'], ignore_errors=True)
+        except Exception: pass
+
+
 class DH_OT_refresh(bpy.types.Operator):
     bl_idname = 'dreihoch.refresh'; bl_label = 'Refresh project list'
     bl_description = 'Load the project list from the Dreihoch server'
@@ -229,6 +376,9 @@ class DH_OT_publish(bpy.types.Operator):
         if JOB['state'] in ('bake', 'upload'):
             self.report({'WARNING'}, 'A bake is already running'); return {'CANCELLED'}
         s = context.scene.dreihoch
+        cloud = (s.device == 'CLOUD'); base, token = cloud_settings()
+        if cloud and not (base and token):
+            self.report({'ERROR'}, 'Cloud bake is not set up yet (Preferences > Add-ons > Dreihoch)'); return {'CANCELLED'}
         settings = {}
         if s.target == NEW_ID:
             name = s.new_name.strip()
@@ -267,8 +417,14 @@ class DH_OT_publish(bpy.types.Operator):
                'file_name': os.path.basename(bpy.data.filepath or 'blender.blend'), 'has_2d_scan': False,
                'version': version, 'settings': settings}
         JOB.update({'state': 'bake', 'pct': 0.0, 'msg': 'Starting background Blender ...', 'url': '', 'error': '', 'mb': 0.0,
-                    'pid': pid, 'name': name, 'stats': None, 'cancel': False, 'work': work, 't0': time.time()})
-        threading.Thread(target=_run_job, args=(cmd, cfg, row), daemon=True).start()
+                    'pid': pid, 'name': name, 'stats': None, 'cancel': False, 'work': work, 't0': time.time(),
+                    'where': 'cloud' if cloud else 'local'})
+        if cloud:
+            ccfg = dict(QUALITY[s.quality]); ccfg['poly_budget'] = int(s.poly_budget)
+            threading.Thread(target=_run_cloud_job, daemon=True,
+                             args=(bpy.app.binary_path, blend, ccfg, row, base, token, str(uuid.uuid4()))).start()
+        else:
+            threading.Thread(target=_run_job, args=(cmd, cfg, row), daemon=True).start()
         wm = context.window_manager
         self._timer = wm.event_timer_add(0.4, window=context.window)
         wm.modal_handler_add(self)
@@ -353,6 +509,10 @@ class DH_PT_panel(bpy.types.Panel):
         sub = box.column(align=True); sub.scale_y = 0.75; sub.active = False
         sub.label(text='Exports everything that renders', icon='RESTRICT_RENDER_OFF')
         sub.label(text='Start view = this viewport', icon='VIEW_CAMERA')
+        if s.device == 'CLOUD' and not all(cloud_settings()):
+            w = box.column(align=True); w.alert = True
+            w.label(text='Cloud bake is not set up yet', icon='ERROR')
+            w.label(text='Preferences > Add-ons > Dreihoch')
 
         if running:
             col = lay.column(align=True)
@@ -375,6 +535,8 @@ class DH_PT_panel(bpy.types.Panel):
                 b = lay.box()
                 b.label(text=JOB['msg'], icon='CHECKMARK')
                 b.label(text='%s tris  -  %s draw calls  -  %d s' % ('{:,}'.format(st.get('tris', 0)), st.get('draw_calls', '?'), int(st.get('total_s', 0))))
+                if st.get('cloud_gpu'):
+                    b.label(text='Cloud: %s (%s)  -  %d s billed' % (st.get('cloud_gpu'), (st.get('gpu') or 'GPU').split(':')[0], int(st.get('cloud_s', 0))))
         url = JOB['url'] or s.last_url
         if url and not running:
             lay.operator('wm.url_open', text='Open in browser', icon='URL').url = url
@@ -389,7 +551,7 @@ def _wrap(text, n):
     return out[:6]
 
 
-CLASSES = (DH_Props, DH_OT_refresh, DH_OT_publish, DH_OT_cancel, DH_OT_unlink, DH_PT_panel)
+CLASSES = (DH_Preferences, DH_Props, DH_OT_refresh, DH_OT_publish, DH_OT_cancel, DH_OT_unlink, DH_PT_panel)
 
 
 def _load_projects_async():

@@ -19,7 +19,7 @@ Farbe). Glanz/Spiegelung bleibt Echtzeit im Viewer -> Metalle bleiben Metalle.
 import bpy, bmesh, sys, os, json, time, math, struct, gzip
 import numpy as np
 
-WORKER_VERSION = '0.1'
+WORKER_VERSION = '0.2'
 T0 = time.time()
 
 
@@ -483,7 +483,7 @@ def oidn_denoise(rgb, work):
         r.resolution_x = w; r.resolution_y = h; r.resolution_percentage = 100
         r.use_compositing = True; r.use_sequencer = False; r.filepath = out; r.use_file_extension = False
         r.image_settings.file_format = 'OPEN_EXR'; r.image_settings.color_mode = 'RGB'; r.image_settings.color_depth = '32'
-        try: r.engine = 'BLENDER_WORKBENCH'
+        try: r.engine = 'CYCLES'; scn.cycles.device = 'CPU'; scn.cycles.samples = 1     # kein OpenGL noetig (Cloud-Container)
         except Exception: pass
         if hasattr(scn, 'compositing_node_group'):                    # Blender 5.x
             tree = bpy.data.node_groups.new('dh_dn', 'CompositorNodeTree'); scn.compositing_node_group = tree
@@ -751,7 +751,7 @@ def main():
     if cfg['device'] == 'GPU':
         try:
             prefs = bpy.context.preferences.addons['cycles'].preferences
-            for t in ('OPTIX', 'CUDA', 'HIP', 'METAL', 'ONEAPI'):
+            for t in (cfg.get('gpu_types') or ('OPTIX', 'CUDA', 'HIP', 'METAL', 'ONEAPI')):
                 try: devs = prefs.get_devices_for_type(t)
                 except Exception: devs = []
                 if devs:
