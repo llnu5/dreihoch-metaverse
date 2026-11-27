@@ -57,6 +57,7 @@
   const SPEEDS = [0.7, 1.5, 4.0, 10.0]; let speed = 1.5;
   const keys = Object.create(null);
   let acc = null, accCtx = null, accN = 0;
+  let attempt = 0, gotStatus = false;
 
   function show(kind, h, p, big) {
     state = kind; card.hidden = (kind === 'live');
@@ -91,6 +92,9 @@
   function connect() {
     if (!pid || !WS) { show('ended', 'Not available', !pid ? 'No project in the link.' : 'Streaming is not set up.'); cBtn.hidden = true; return; }
     show('connecting', 'Starting …', 'Waking up a cloud GPU');
+    // solange noch keine Meldung vom Server da ist, wartet Modal auf eine freie GPU
+    const mine = ++attempt; gotStatus = false;
+    setTimeout(() => { if (mine === attempt && state === 'connecting' && !gotStatus) cP.textContent = 'Cloud GPUs are busy right now – still waiting for a free one …'; }, 15000);
     chip.style.display = 'none';
     try { if (ws) ws.close(); } catch (e) {}
     ws = new WebSocket(WS + '?p=' + encodeURIComponent(pid));
@@ -120,7 +124,7 @@
         return;
       }
       let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
-      if (m.t === 'status') { if (state === 'connecting') cP.textContent = m.msg; }
+      if (m.t === 'status') { gotStatus = true; if (state === 'connecting') cP.textContent = m.msg; }
       else if (m.t === 'ready') { if (pose) sendPose(); else pose = m.pose; }      // nach Reconnect an alter Stelle weiter
       else if (m.t === 'frame') meta = m;
       else if (m.t === 'idle') show('idle', 'Still there?', 'The cloud GPU shuts down to save costs.', m.left);

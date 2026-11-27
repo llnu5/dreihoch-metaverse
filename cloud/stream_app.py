@@ -27,7 +27,8 @@ BLENDER_URL = 'https://download.blender.org/release/Blender%s/blender-%s-linux-x
     '.'.join(BLENDER_VERSION.split('.')[:2]), BLENDER_VERSION)
 # RTX PRO 6000 (Blackwell): in Cycles/OptiX rund doppelt so schnell wie die L40S (Blender Open Data 4.5: ~15500 zu ~7800-9300)
 # bei 1,55-fachem Preis. H100/H200/A100 sind fuer Cycles langsamer UND teurer (keine RT-Kerne).
-GPU = os.environ.get('DH_GPU', 'RTX-PRO-6000')
+# In Europa sind RTX PRO 6000 zeitweise knapp (Zuteilung > 1 min) -> Liste = Reihenfolge der Wahl, die L40S ist der Rueckfall.
+GPU = [g.strip() for g in os.environ.get('DH_GPU', 'RTX-PRO-6000,L40S').split(',') if g.strip()]
 SUPABASE_URL = 'https://static.63.89.13.49.clients.your-server.de'
 # oeffentlicher (anon) Schluessel - derselbe wie im Viewer, nur zum Lesen der Projektzeile
 SUPABASE_ANON = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoiYW5vbiIsImlzcyI6InN1cGFiYXNlIiwiaWF0IjoxNzkyNDA2NDM4LCJleHAiOjE5NTAwODY0Mzh9.Muyz13I6F-ZRs3Waez3lGAEqtBjM41QZhumgr5A-CSY'
@@ -36,10 +37,12 @@ IDLE_AFTER = 30        # Sekunden ohne Eingabe, bis der Countdown erscheint
 COUNTDOWN = 30         # Sekunden Countdown, danach wird beendet
 SESSION_MAX = 20 * 60  # laengste Sitzung
 MAX_VIEWERS = 2        # gleichzeitig laufende GPUs
-# Standort: GPU in Europa (Aufschlag 1,15x) UND Datenverkehr ueber Dublin statt Virginia (kostenlos).
-# Nur beides zusammen senkt die Verzoegerung. Achtung: routing_region laesst sich nur beim ERSTEN Deploy
-# einer Funktion setzen - zum Aendern die Funktion umbenennen (das aendert die Adresse in config.js).
-REGION = 'eu'
+# Standort: am 2026-11-27 getestet - mit region='eu' teilt Modal zeitweise GAR KEINE GPU zu (150 s gewartet,
+# L40S wie RTX PRO 6000, auch mit Rueckfall-Liste), ohne Vorgabe startet sie in 2-3 s (landet meist in us-east).
+# Deshalb Standort frei; mit DH_REGION=eu beim Deploy laesst sich Europa erzwingen (Aufschlag 1,15x).
+# routing_region (Datenverkehr ueber Dublin, kostenlos) laesst sich nur beim ERSTEN Deploy einer Funktion
+# setzen - zum Aendern die Funktion umbenennen (das aendert die Adresse in config.js).
+REGION = os.environ.get('DH_REGION', '') or None
 ROUTING = 'eu-west'
 
 HERE = Path(__file__).resolve().parent
@@ -68,6 +71,14 @@ def live():
 
     web = FastAPI(title='Dreihoch Stream')
 
+    def gpu_name():
+        try:
+            import subprocess
+            out = subprocess.check_output(['nvidia-smi', '--query-gpu=name', '--format=csv,noheader'], timeout=10).decode().strip()
+            return out.splitlines()[0].replace('NVIDIA ', '') if out else '?'
+        except Exception:
+            return '?'
+
     def get_project(pid):
         h = {'apikey': SUPABASE_ANON, 'Authorization': 'Bearer ' + SUPABASE_ANON}
         url = SUPABASE_URL + '/rest/v1/projects?id=eq.%s&select=id,name,type,file_path,version' % pid
@@ -94,8 +105,9 @@ def live():
             await sock.send_text(json.dumps(dict(t='status', msg=msg, **kw)))
 
         try:
-            await say('Cloud GPU is up (%s) ...' % GPU)
-            print('[stream] container region:', os.environ.get('MODAL_REGION'), os.environ.get('MODAL_CLOUD_PROVIDER'))
+            name = await loop.run_in_executor(None, gpu_name)
+            await say('Cloud GPU is up (%s) ...' % name)
+            print('[stream] gpu:', name, '| region:', os.environ.get('MODAL_REGION'), os.environ.get('MODAL_CLOUD_PROVIDER'))
             row = await loop.run_in_executor(None, get_project, p) if p else None
             if not row or row.get('type') != 'stream':
                 await sock.send_text(json.dumps({'t': 'bye', 'reason': 'error', 'msg': 'This project cannot be streamed.'}))
