@@ -105,7 +105,7 @@ let open = false;
 function setOpen(v) { open = v; panel.classList.toggle('open', v); btnBm.classList.toggle('active', v); }
 btnBm.addEventListener('click', () => setOpen(!open));
 panel.querySelector('.min').addEventListener('click', () => setOpen(false));
-setOpen(true);   // Bookmark-Liste standardmäßig offen beim Laden
+setOpen(!(window.matchMedia && matchMedia('(max-width: 640px)').matches));   // Bookmark-Liste beim Laden offen - ausser auf dem Handy (dort verdeckt sie das Bild)
 
 // ---------------------------------------------------------------------------
 //  Anlegen

@@ -78,7 +78,7 @@
     #topbar {
       position: fixed; top: 14px; left: 50%; transform: translateX(-50%); z-index: 20;
       display: flex; align-items: center; gap: 3px; flex-wrap: wrap; justify-content: center;
-      max-width: calc(100vw - 20px); padding: 5px;
+      width: max-content; max-width: calc(100vw - 20px); padding: 5px;
       background: var(--mat); -webkit-backdrop-filter: var(--blur); backdrop-filter: var(--blur);
       border: 1px solid var(--hairline); border-radius: 18px; box-shadow: var(--shadow);
     }
@@ -132,6 +132,10 @@
     #crosshair::after { content: ""; position: absolute; inset: 0; margin: auto; width: 2px; height: 2px;
       background: rgba(255,255,255,.9); border-radius: 50%; }
     body.looking #crosshair { opacity: 1; }
+    /* Handy / Touch (gyro.js setzt body.dh-touch): Tastatur-Hilfe weg, Leiste unter den Namens-Chip */
+    body.dh-touch #hud, body.dh-touch #speedbadge { display: none !important; }
+    body.dh-touch canvas { touch-action: none; }          /* Wischen = umsehen, nicht die Seite verschieben */
+    @media (max-width: 640px) { body.dh-touch #topbar { top: 58px; } body.dh-touch #bm-panel { top: 116px; } }
     #err { position: fixed; left: 50%; transform: translateX(-50%); bottom: 16px; max-width: 92vw;
       background: rgba(255,69,58,.92); -webkit-backdrop-filter: var(--blur); backdrop-filter: var(--blur);
       color: #fff; padding: 11px 16px; font-size: 13px; border-radius: 12px; z-index: 60; display: none; box-shadow: var(--shadow); }
@@ -204,12 +208,14 @@
   </script>
   <!-- ?v=… = Cache-Busting: bei jeder Code-Änderung die Zahl erhöhen,
        damit Browser garantiert die neue Version laden (kein veralteter Cache). -->
-  <script src="./config.js?v=52"></script>
-  <script type="module" src="./main.js?v=52"></script>
-  <script type="module" src="./comments.js?v=52"></script>
-  <script type="module" src="./measurements.js?v=52"></script>
-  <script type="module" src="./chat.js?v=52"></script>
-  <script type="module" src="./bookmarks.js?v=52"></script>
-  <script type="module" src="./daylight.js?v=52"></script>
+  <script src="./config.js?v=53"></script>
+  <script type="module" src="./main.js?v=53"></script>
+  <script type="module" src="./comments.js?v=53"></script>
+  <script type="module" src="./measurements.js?v=53"></script>
+  <script type="module" src="./chat.js?v=53"></script>
+  <script type="module" src="./bookmarks.js?v=53"></script>
+  <script type="module" src="./daylight.js?v=53"></script>
+  <script src="./gyro.js?v=53"></script>
+  <script type="module" src="./mobile.js?v=53"></script>
 </body>
 </html>

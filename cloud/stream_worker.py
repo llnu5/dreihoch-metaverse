@@ -9,6 +9,12 @@ dem lokalen Relay (stream_app.py), nimmt Kamera-Posen entgegen und schickt JPEG-
   - sobald die Kamera steht: erst eine schnelle Vorschau, dann das Endbild in mehreren kurzen
     Durchgaengen (je anderer Seed). Der Browser mittelt die Durchgaenge. So blockiert kein
     einzelner Rendervorgang lange, und eine neue Eingabe wird nach spaetestens ~0,5 s bedient.
+
+Ueberrand: jedes Bild wird mit etwas groesserem Blickwinkel gerendert, als der Bildschirm zeigt. Kleine
+Drehungen (Handy in der Hand, Maus) verschiebt der Browser sofort selbst im vorhandenen Bild und fragt
+erst bei groesserer Abweichung ein neues an. So kann das Endbild fertig rechnen, obwohl sich der Blick
+leicht bewegt. Jedes Bild traegt dafuer seine Blickrichtung (yaw, pitch) und seine Bildwinkel mit:
+th/tv = halber Tangens des Bildschirm-Ausschnitts, oth/otv = des ganzen gerenderten Bildes.
 """
 import bpy, sys, os, json, socket, select, time, math
 from mathutils import Matrix, Vector
@@ -23,6 +29,9 @@ FINAL_SPP = 256          # ... und Samples insgesamt, verteilt auf Durchgaenge v
 PASS_BUDGET = 0.5        # ... so vielen Sekunden
 MAX_PASSES = 16
 LEVELS = 2
+MARGIN_MOVE = (math.radians(9.0), math.radians(7.0))     # Ueberrand (waagerecht, senkrecht) in Bewegung: gross, kostet dort kaum Zeit
+MARGIN_STILL = (math.radians(4.0), math.radians(4.0))    # im Stand: klein, damit das Endbild nicht viel laenger rechnet (~1,5x Flaeche)
+OPT = {}                                                 # Optik der Original-Kamera
 
 sock = socket.create_connection(('127.0.0.1', PORT))
 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -90,6 +99,9 @@ def setup():
     if base is not None: cam.matrix_world = base.matrix_world.copy()
     else: cam.location = (0.0, -6.0, 1.6); cam.rotation_euler = (math.radians(90), 0.0, 0.0)
     sc.camera = cam
+    d = cam_data
+    OPT.update(ok=(d.type == 'PERSP'), lens=float(d.lens), sw=float(d.sensor_width), sh=float(d.sensor_height), fit=d.sensor_fit,
+               shift_x=float(d.shift_x), shift_y=float(d.shift_y))
     bpy.context.view_layer.update()
     f = (cam.matrix_world.to_3x3() @ Vector((0.0, 0.0, -1.0))).normalized()
     pose = {'x': cam.matrix_world.translation.x, 'y': cam.matrix_world.translation.y, 'z': cam.matrix_world.translation.z,
@@ -108,9 +120,29 @@ def apply_pose(cam, p):
     cam.matrix_world = m
 
 
-def render(sc, height, samples, aspect, seed=0):
+def frame_view(cam, height, aspect, margin):
+    """Bildgroesse und Kamera-Optik fuer ein Bild, dessen Bildschirm-Ausschnitt `height` Pixel hoch ist,
+    plus Ueberrand `margin` (rad). Liefert (Breite, Hoehe, Bildwinkel fuer den Browser)."""
     h = int(height); w = int(round(h * aspect / 2.0)) * 2
-    sc.render.resolution_x = max(64, w); sc.render.resolution_y = max(64, h)
+    o = OPT
+    if not o.get('ok'): return max(64, w), max(64, h), {}
+    a = w / float(h)
+    if o['fit'] == 'VERTICAL': large = o['sh'] / (2.0 * o['lens']); tv = large; th = tv * a
+    else:
+        large = o['sw'] / (2.0 * o['lens'])
+        if o['fit'] == 'HORIZONTAL' or a >= 1.0: th = large; tv = th / a
+        else: tv = large; th = tv * a
+    oth = math.tan(min(1.45, math.atan(th) + margin[0])); otv = math.tan(min(1.45, math.atan(tv) + margin[1]))
+    W = min(4096, max(64, int(round(w * oth / th / 2.0)) * 2)); H = min(4096, max(64, int(round(h * otv / tv / 2.0)) * 2))
+    otv = oth * H / float(W)                                  # passend zu den ganzen Pixeln
+    d = cam.data
+    d.sensor_fit = 'HORIZONTAL'; d.sensor_width = o['sw']; d.lens = o['sw'] / (2.0 * oth)
+    d.shift_x = o['shift_x'] * large / oth; d.shift_y = o['shift_y'] * large / oth      # Shift der Original-Kamera behalten
+    return W, H, {'th': round(th, 5), 'tv': round(tv, 5), 'oth': round(oth, 5), 'otv': round(otv, 5)}
+
+
+def render(sc, w, h, samples, seed=0):
+    sc.render.resolution_x = int(w); sc.render.resolution_y = int(h)
     sc.cycles.samples = int(samples); sc.cycles.seed = int(seed)
     t = time.time()
     try:
@@ -128,7 +160,7 @@ def render(sc, height, samples, aspect, seed=0):
             sc.cycles.use_denoising = False
             bpy.ops.render.render(write_still=True)
     with open(OUT, 'rb') as f: data = f.read()
-    return data, w, h, time.time() - t
+    return data, time.time() - t
 
 
 def main():
@@ -136,7 +168,7 @@ def main():
     aspect = 16.0 / 9.0
     send({'t': 'ready', 'pose': pose, 'lens': float(cam.data.lens), 'gpu': gpu})
     send({'t': 'status', 'msg': 'Loading ray tracing (first image takes a moment) ...'})
-    dirty = True; first = True
+    dirty = True; first = True; here = {}
     stage = 0                 # 0 = Vorschau fehlt, 1 = Endbild wird gesammelt, 2 = fertig
     k = n_pass = pass_spp = 0; acc_ms = 0.0
     while True:
@@ -153,27 +185,31 @@ def main():
                 bench(sc, cam, pose, aspect); dirty = True
         if dirty:
             apply_pose(cam, pose); dirty = False; stage = 0
-            data, w, h, dt = render(sc, MOVE[0], MOVE[1], aspect)
-            send({'t': 'frame', 'n': len(data), 'w': w, 'h': h, 'spp': MOVE[1], 'level': 0, 'levels': LEVELS, 'ms': int(dt * 1000), 'first': first}, data)
-            if first: print('[stream] first frame after %.1fs (%s, denoise=%s)' % (dt, gpu, sc.cycles.use_denoising), flush=True)
+            here = {'yaw': round(pose['yaw'], 5), 'pitch': round(pose['pitch'], 5)}       # Blickrichtung dieses und der folgenden Bilder
+            w, h, view = frame_view(cam, MOVE[0], aspect, MARGIN_MOVE)
+            data, dt = render(sc, w, h, MOVE[1])
+            send(dict(view, **here, t='frame', n=len(data), w=w, h=h, spp=MOVE[1], level=0, levels=LEVELS, ms=int(dt * 1000), first=first), data)
+            if first: print('[stream] first frame after %.1fs (%s, denoise=%s, %dx%d)' % (dt, gpu, sc.cycles.use_denoising, w, h), flush=True)
             first = False
             continue
         if stage == 0:
-            data, w, h, dt = render(sc, PREVIEW[0], PREVIEW[1], aspect)
-            send({'t': 'frame', 'n': len(data), 'w': w, 'h': h, 'spp': PREVIEW[1], 'level': 1, 'levels': LEVELS, 'ms': int(dt * 1000)}, data)
+            w, h, view = frame_view(cam, PREVIEW[0], aspect, MARGIN_STILL)
+            data, dt = render(sc, w, h, PREVIEW[1])
+            send(dict(view, **here, t='frame', n=len(data), w=w, h=h, spp=PREVIEW[1], level=1, levels=LEVELS, ms=int(dt * 1000)), data)
             # aus der Vorschau schaetzen, wie viele Samples in einen Durchgang passen
             per = max(1e-10, dt - 0.06) / float(PREVIEW[1] * w * h)                 # Sekunden je Sample und Pixel
-            fw = int(round(FINAL_H * aspect / 2.0)) * 2
-            pass_spp = max(8, min(FINAL_SPP, int(PASS_BUDGET / (per * fw * FINAL_H))))
+            fw, fh, _ = frame_view(cam, FINAL_H, aspect, MARGIN_STILL)
+            pass_spp = max(8, min(FINAL_SPP, int(PASS_BUDGET / (per * fw * fh))))
             n_pass = min(MAX_PASSES, int(math.ceil(FINAL_SPP / float(pass_spp))))
             pass_spp = int(math.ceil(FINAL_SPP / float(n_pass)))
             k = 0; acc_ms = 0.0; stage = 1
         elif stage == 1:
             k += 1
-            data, w, h, dt = render(sc, FINAL_H, pass_spp, aspect, seed=k)
+            w, h, view = frame_view(cam, FINAL_H, aspect, MARGIN_STILL)
+            data, dt = render(sc, w, h, pass_spp, seed=k)
             acc_ms += dt; last = (k >= n_pass)
-            send({'t': 'frame', 'n': len(data), 'w': w, 'h': h, 'spp': min(FINAL_SPP, k * pass_spp), 'level': LEVELS if last else 1, 'levels': LEVELS,
-                  'ms': int(acc_ms * 1000), 'acc': k, 'of': n_pass}, data)
+            send(dict(view, **here, t='frame', n=len(data), w=w, h=h, spp=min(FINAL_SPP, k * pass_spp), level=LEVELS if last else 1, levels=LEVELS,
+                      ms=int(acc_ms * 1000), acc=k, of=n_pass), data)
             if last: stage = 2
 
 
@@ -185,7 +221,8 @@ def bench(sc, cam, pose, aspect):
         ts = []
         for i in range(n):
             p = dict(pose); p['yaw'] += 0.01 * (i + 1); apply_pose(cam, p)
-            ts.append(render(sc, h, spp, aspect)[3])
+            w2, h2, _ = frame_view(cam, h, aspect, (0.0, 0.0))
+            ts.append(render(sc, w2, h2, spp)[1])
         ts.sort(); res.append('%s=%d' % (label, ts[len(ts) // 2] * 1000))
     c = sc.cycles
     run('360/4', 360, 4); run('360/1', 360, 1); run('540/4', 540, 4); run('540/2', 540, 2); run('720/4', 720, 4); run('720/8', 720, 8)

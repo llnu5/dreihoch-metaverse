@@ -27,6 +27,7 @@
   #title { position:fixed; left:16px; top:16px; padding:7px 13px; border-radius:99px; font-size:12.5px; font-weight:600; z-index:4; max-width:50vw; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   #hud { position:fixed; left:16px; bottom:16px; padding:11px 14px; border-radius:16px; font-size:12px; color:var(--label2); line-height:1.7; z-index:4; }
   #hud kbd { display:inline-block; min-width:16px; padding:1px 5px; border-radius:5px; background:rgba(120,120,128,.36); color:#fff; font:600 11px var(--font); text-align:center; }
+  @media (max-width: 520px) { #chip b { display:none; } #title { max-width: calc(100vw - 170px); } }
   [hidden] { display:none !important; }
 </style>
 </head>
@@ -44,16 +45,20 @@
 </div>
 
 <script src="./config.js?v=2"></script>
+<script src="./gyro.js?v=1"></script>
 <script>
 (() => {
   const pid = new URLSearchParams(location.search).get('p');
   const WS = window.STREAM_WS;
-  const cv = document.getElementById('view'), ctx = cv.getContext('2d');
+  const cv = document.getElementById('view');
+  const gl = cv.getContext('webgl', { alpha: false, antialias: false, preserveDrawingBuffer: true });
+  const ctx = gl ? null : cv.getContext('2d');             // ohne WebGL: einfache Verschiebung (draw2d)
   const card = document.getElementById('card'), cH = document.getElementById('c-h'), cP = document.getElementById('c-p'),
         cBig = document.getElementById('c-big'), cBtn = document.getElementById('c-btn'), spin = document.getElementById('spin');
   const chip = document.getElementById('chip'), chipT = document.getElementById('chip-t'), chipN = document.getElementById('chip-n');
 
-  let ws = null, pose = null, meta = null, lastBmp = null, state = 'connecting', sendTimer = null, dirty = false;
+  let ws = null, pose = null, meta = null, frame = null, state = 'connecting', sendTimer = null, dirty = false;
+  let sent = null, lastManual = 0, drawnYaw = NaN, drawnPitch = NaN;
   const SPEEDS = [0.7, 1.5, 4.0, 10.0]; let speed = 1.5;
   const keys = Object.create(null);
   let acc = null, accCtx = null, accN = 0;
@@ -69,18 +74,81 @@
   function fit() {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     cv.width = Math.round(innerWidth * dpr); cv.height = Math.round(innerHeight * dpr);
-    if (lastBmp) draw(lastBmp);
+    draw();
     if (ws && ws.readyState === 1) ws.send(JSON.stringify({ t: 'aspect', a: innerWidth / innerHeight }));
   }
-  function draw(bmp) {
-    const s = Math.max(cv.width / bmp.width, cv.height / bmp.height), w = bmp.width * s, h = bmp.height * s;
-    ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(bmp, (cv.width - w) / 2, (cv.height - h) / 2, w, h);
+  // Das Bild zeigt mehr, als der Bildschirm braucht (Ueberrand). Weicht die aktuelle Blickrichtung von der
+  // des Bildes ab, wird es hier sofort perspektivisch richtig umgerechnet - ohne auf ein neues Bild aus der
+  // Cloud zu warten. Fuer jeden Bildschirmpunkt: Blickstrahl der aktuellen Kamera -> in die Kamera des Bildes
+  // drehen (M) -> dort nachschlagen.
+  let uScr = null, uImg = null, uM = null, texOf = null;
+  if (gl) {
+    const sh = (t, src) => { const o = gl.createShader(t); gl.shaderSource(o, src); gl.compileShader(o); return o; };
+    const prog = gl.createProgram();
+    gl.attachShader(prog, sh(gl.VERTEX_SHADER, 'attribute vec2 a; varying vec2 p; void main(){ p = a; gl_Position = vec4(a, 0.0, 1.0); }'));
+    gl.attachShader(prog, sh(gl.FRAGMENT_SHADER,
+      'precision highp float; uniform sampler2D tex; uniform vec2 scr; uniform vec2 img; uniform mat3 M; varying vec2 p;' +
+      'void main(){ vec3 d = M * vec3(p.x * scr.x, p.y * scr.y, 1.0); vec2 uv = d.xy / max(d.z, 1e-4) / img;' +
+      ' if (d.z <= 0.0 || abs(uv.x) > 1.0 || abs(uv.y) > 1.0) { gl_FragColor = vec4(0.043, 0.051, 0.063, 1.0); return; }' +
+      ' gl_FragColor = vec4(texture2D(tex, vec2(uv.x * 0.5 + 0.5, 0.5 - uv.y * 0.5)).rgb, 1.0); }'));
+    gl.linkProgram(prog); gl.useProgram(prog);
+    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+    const la = gl.getAttribLocation(prog, 'a'); gl.enableVertexAttribArray(la); gl.vertexAttribPointer(la, 2, gl.FLOAT, false, 0, 0);
+    gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    uScr = gl.getUniformLocation(prog, 'scr'); uImg = gl.getUniformLocation(prog, 'img'); uM = gl.getUniformLocation(prog, 'M');
+  }
+  // Achsen einer Kamera (Z oben): rechts, oben, vorn
+  function basis(yaw, pitch) {
+    const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
+    return [[sy, -cy, 0], [-sp * cy, -sp * sy, cp], [cp * cy, cp * sy, sp]];
+  }
+  function draw() {
+    if (!frame) return;
+    if (pose) { drawnYaw = pose.yaw; drawnPitch = pose.pitch; }
+    if (!gl) { draw2d(); return; }
+    const img = frame.img, m = frame.m;
+    if (texOf !== frame) { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img); texOf = frame; }
+    gl.viewport(0, 0, cv.width, cv.height);
+    let ith, itv, vth, vtv; const M = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+    if (m && m.oth && pose && typeof m.yaw === 'number') {
+      ith = m.oth; itv = m.otv; vth = m.th; vtv = m.tv;
+      const C = basis(pose.yaw, pose.pitch), B = basis(m.yaw, m.pitch);
+      for (let j = 0; j < 3; j++) for (let i = 0; i < 3; i++) M[j * 3 + i] = B[i][0] * C[j][0] + B[i][1] * C[j][1] + B[i][2] * C[j][2];
+    } else { ith = img.width / img.height; itv = 1; vth = ith; vtv = 1; }     // Bild ohne Ueberrand: einfach bildfuellend
+    const S = Math.max(cv.width / (2 * vth), cv.height / (2 * vtv));           // Pixel je Tangens-Einheit
+    gl.uniform2f(uScr, cv.width / (2 * S), cv.height / (2 * S)); gl.uniform2f(uImg, ith, itv); gl.uniformMatrix3fv(uM, false, new Float32Array(M));
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+  function draw2d() {
+    const img = frame.img, m = frame.m;
+    ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.imageSmoothingQuality = 'high';
+    if (!m || !m.oth || !pose || typeof m.yaw !== 'number') {             // Bild ohne Ueberrand: einfach bildfuellend
+      const s = Math.max(cv.width / img.width, cv.height / img.height), w = img.width * s, h = img.height * s;
+      ctx.drawImage(img, (cv.width - w) / 2, (cv.height - h) / 2, w, h); return;
+    }
+    const S = Math.max(cv.width / (2 * m.th), cv.height / (2 * m.tv));     // Pixel je Tangens-Einheit
+    // Achsen der aktuellen Kamera (Z oben) und Blickrichtung/Oben des Bildes
+    const cy = Math.cos(pose.yaw), sy = Math.sin(pose.yaw), cp = Math.cos(pose.pitch), sp = Math.sin(pose.pitch);
+    const F = [cp * cy, cp * sy, sp], R = [sy, -cy, 0], U = [-sp * cy, -sp * sy, cp];
+    const c0 = Math.cos(m.yaw), s0 = Math.sin(m.yaw), cq = Math.cos(m.pitch), sq = Math.sin(m.pitch);
+    const f0 = [cq * c0, cq * s0, sq], u0 = [-sq * c0, -sq * s0, cq];
+    const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    const z = dot(f0, F);
+    ctx.fillStyle = '#0b0d10'; ctx.fillRect(0, 0, cv.width, cv.height);
+    if (z < 0.2) return;                                                   // Bild liegt weit ausserhalb des Blickfelds
+    const x = dot(f0, R) / z, y = dot(f0, U) / z, ang = Math.atan2(dot(u0, R), dot(u0, U));
+    ctx.translate(cv.width / 2 + S * x, cv.height / 2 - S * y); ctx.rotate(ang);
+    const w = 2 * m.oth * S, h = 2 * m.otv * S;
+    ctx.drawImage(img, -w / 2, -h / 2, w, h);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
   }
   function sendPose() {
     if (!ws || ws.readyState !== 1 || !pose) return;
     ws.send(JSON.stringify({ t: 'pose', x: pose.x, y: pose.y, z: pose.z, yaw: pose.yaw, pitch: pose.pitch }));
-    dirty = false;
+    dirty = false; sent = { yaw: pose.yaw, pitch: pose.pitch };
   }
   function touch() {            // Kamera wurde veraendert -> gedrosselt senden
     dirty = true;
@@ -112,7 +180,7 @@
           } else { accN++; accCtx.globalAlpha = 1 / accN; accCtx.drawImage(bmp, 0, 0); }
           src = acc;
         }
-        lastBmp = src; draw(src);
+        frame = { img: src, m }; draw();
         if (state === 'connecting') show('live');
         if (m) {
           chip.style.display = 'flex';
@@ -125,7 +193,7 @@
       }
       let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
       if (m.t === 'status') { gotStatus = true; if (state === 'connecting') cP.textContent = m.msg; }
-      else if (m.t === 'ready') { if (pose) sendPose(); else pose = m.pose; }      // nach Reconnect an alter Stelle weiter
+      else if (m.t === 'ready') { if (pose) sendPose(); else { pose = m.pose; sent = { yaw: pose.yaw, pitch: pose.pitch }; } }      // nach Reconnect an alter Stelle weiter
       else if (m.t === 'frame') meta = m;
       else if (m.t === 'idle') show('idle', 'Still there?', 'The cloud GPU shuts down to save costs.', m.left);
       else if (m.t === 'awake') show('live');
@@ -141,8 +209,10 @@
   cv.addEventListener('pointerup', (e) => { dragging = false; cv.classList.remove('drag'); });
   cv.addEventListener('pointermove', (e) => {
     if (!dragging || !pose || state !== 'live') return;
-    pose.yaw -= (e.clientX - px) * 0.0035; pose.pitch = Math.max(-1.45, Math.min(1.45, pose.pitch - (e.clientY - py) * 0.0035));
-    px = e.clientX; py = e.clientY; touch();
+    const dYaw = -(e.clientX - px) * 0.0035;
+    if (G && G.active) { G.addYaw(dYaw); baseYaw += dYaw; }                    // Handy steuert den Blick: Wischen dreht den Raum weiter
+    else { pose.yaw += dYaw; pose.pitch = Math.max(-1.45, Math.min(1.45, pose.pitch - (e.clientY - py) * 0.0035)); lastManual = performance.now(); }
+    px = e.clientX; py = e.clientY;
   });
   addEventListener('keydown', (e) => {
     stay();
@@ -154,9 +224,36 @@
   cBtn.addEventListener('click', () => { if (state === 'idle') stay(); else connect(); });
   addEventListener('resize', fit);
 
+  // ---- Handy: "Fenster in den Raum" (Lagesensor steuert den Blick) + Lauf-Knopf
+  const G = window.DHGyro; let baseYaw = 0, gyroAligned = false;
+  // Ab dieser Abweichung von der zuletzt angefragten Blickrichtung wird ein neues Bild verlangt. Darunter
+  // verschiebt draw() das vorhandene Bild - haelt man das Handy einigermassen still, rechnet das Endbild durch.
+  const REQ_WIDE = 0.035;       // ~2 Grad, wenn die Bilder Ueberrand haben
+  const REQ_NONE = 0.004;       // ohne Ueberrand: praktisch sofort
+  if (G && G.touchUI) {
+    document.getElementById('hud').hidden = true;
+    G.mountBar({
+      onStart: () => { gyroAligned = false; stay(); },
+      onRecenter: () => { G.align(baseYaw); stay(); },
+      onWalk: (on) => { keys.KeyW = on; if (on) stay(); },
+    });
+  }
+
   let tPrev = performance.now();
   function tick(t) {
     const dt = Math.min(0.1, (t - tPrev) / 1000); tPrev = t;
+    if (pose && G && G.active && (state === 'live' || state === 'idle')) {
+      if (!gyroAligned) { baseYaw = pose.yaw; G.align(baseYaw); gyroAligned = true; }      // Raum stabilisieren: Handy-Richtung = aktuelle Blickrichtung
+      const g = G.get();
+      if (g) { pose.yaw = g.yaw; pose.pitch = Math.max(-1.45, Math.min(1.45, g.pitch)); }
+    }
+    if (pose && sent && (state === 'live' || state === 'idle')) {
+      let dy = pose.yaw - sent.yaw; dy = Math.atan2(Math.sin(dy), Math.cos(dy));
+      const dev = Math.max(Math.abs(dy) * Math.cos(pose.pitch), Math.abs(pose.pitch - sent.pitch));
+      const gyro = !!(G && G.active), wide = !!(frame && frame.m && frame.m.oth);
+      if (dev > (wide ? REQ_WIDE : REQ_NONE)) touch();
+      else if (dev > 2e-4 && !gyro && state === 'live' && t - lastManual > 220) touch();   // Maus/Finger losgelassen: genau diese Richtung fertig rechnen
+    }
     if (pose && state === 'live') {
       const f = (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0), r = (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0), u = (keys.KeyE ? 1 : 0) - (keys.KeyQ ? 1 : 0);
       if (f || r || u) {
@@ -164,6 +261,7 @@
         pose.x += (cy * f + sy * r) * s; pose.y += (sy * f - cy * r) * s; pose.z += u * s; touch();
       }
     }
+    if (pose && frame && (pose.yaw !== drawnYaw || pose.pitch !== drawnPitch)) draw();
     requestAnimationFrame(tick);
   }
 
@@ -172,6 +270,8 @@
     fetch(`${window.SUPABASE_URL}/rest/v1/projects?id=eq.${encodeURIComponent(pid)}&select=name`, { headers: { apikey: window.SUPABASE_ANON_KEY, Authorization: 'Bearer ' + window.SUPABASE_ANON_KEY } })
       .then((r) => r.json()).then((rows) => { if (rows && rows[0]) { document.getElementById('title').textContent = rows[0].name + ' · live from Blender'; document.title = rows[0].name + ' · Live'; } }).catch(() => {});
   }
+  // Zum Pruefen (stream.html?...&debug=1): Blick setzen, ohne auf Eingaben/Bildtakt angewiesen zu sein
+  if (/[?&]debug=1(&|$)/.test(location.search)) window.__stream = { pose: () => pose, frame: () => frame, setView: (y, p) => { pose.yaw = y; pose.pitch = p; draw(); }, send: sendPose };
   fit(); requestAnimationFrame(tick); connect();
 })();
 </script>

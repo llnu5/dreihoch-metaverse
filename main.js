@@ -830,6 +830,7 @@ window.viewer = {
   getModel: () => model,
   isWalkMode: () => mode === 'walk',
   isLooking: () => looking,
+  isTweening: () => !!tween,                               // laeuft gerade ein Kameraflug (Bookmark, Kommentar)?
   raycastModel, worldToScreen, isOccluded, flyTo, flyToPose, getPose,
   addFrameCallback: (fn) => { frameCallbacks.push(fn); },
   setFrameCallback: (fn) => { frameCallbacks.push(fn); }, // additiv (Rückwärtskompatibilität)
