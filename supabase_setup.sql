@@ -122,3 +122,15 @@ drop policy if exists models_read  on storage.objects;
 drop policy if exists models_write on storage.objects;
 create policy models_read  on storage.objects for select using (bucket_id = 'models');
 create policy models_write on storage.objects for all    using (bucket_id = 'models') with check (bucket_id = 'models');
+
+-- ---------------------------------------------------------------------------
+--  Blender-Streaming: PRIVATER Bucket fuer die Original-.blend-Dateien.
+--  Der oeffentliche (anon) Schluessel darf nur HOCHLADEN, nicht lesen/auflisten.
+--  Gelesen wird ausschliesslich mit dem Service-Schluessel (Modal-Secret "dreihoch-stream").
+--  projects.type = 'stream', projects.file_path = 'scenes/<projekt>/v<n>-<zufall>.blend'
+-- ---------------------------------------------------------------------------
+insert into storage.buckets (id, name, public, file_size_limit)
+  values ('scenes','scenes', false, 1073741824)
+  on conflict (id) do update set public = false, file_size_limit = 1073741824;
+drop policy if exists scenes_insert on storage.objects;
+create policy scenes_insert on storage.objects for insert with check (bucket_id = 'scenes');

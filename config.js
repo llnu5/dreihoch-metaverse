@@ -11,3 +11,5 @@ window.SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoiYW5
 window.PROJECT_ID = new URLSearchParams(location.search).get('p') || null;
 // Base URL for public storage files
 window.STORAGE_BASE = window.SUPABASE_URL + '/storage/v1/object/public/models/';
+// Blender-Streaming (stream.html): WebSocket der Modal-App "dreihoch-stream" (cloud/stream_app.py)
+window.STREAM_WS = 'wss://linus-36749--dreihoch-stream-stream.us-east.modal.run/ws';

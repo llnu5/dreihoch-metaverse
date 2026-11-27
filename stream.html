@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Dreihoch Metaverse – Live</title>
+<style>
+  :root { --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    --label:#fff; --label2:rgba(235,235,245,.72); --label3:rgba(235,235,245,.42); --blue:#0a84ff; --green:#30d158; --orange:#ff9f0a;
+    --mat:rgba(28,28,30,.72); --hair:rgba(255,255,255,.14); --blur:saturate(180%) blur(24px); --shadow:0 12px 40px rgba(0,0,0,.45); }
+  html, body { margin:0; height:100%; background:#0b0d10; color:var(--label); font-family:var(--font); overflow:hidden; }
+  #view { position:fixed; inset:0; width:100%; height:100%; display:block; cursor:grab; touch-action:none; }
+  #view.drag { cursor:grabbing; }
+  .glass { background:var(--mat); -webkit-backdrop-filter:var(--blur); backdrop-filter:var(--blur); border:1px solid var(--hair); box-shadow:var(--shadow); }
+  #card { position:fixed; left:50%; top:50%; transform:translate(-50%,-50%); width:min(380px, 86vw); padding:26px 26px 22px; border-radius:22px; text-align:center; z-index:5; }
+  #card h1 { font-size:19px; margin:0 0 6px; font-weight:700; letter-spacing:-.2px; }
+  #card p { margin:0; font-size:13.5px; line-height:1.45; color:var(--label2); min-height:20px; }
+  #card .big { font-size:54px; font-weight:700; font-variant-numeric:tabular-nums; margin:10px 0 2px; letter-spacing:-1px; }
+  #card button { margin-top:18px; width:100%; border:0; border-radius:12px; padding:12px; font:600 14.5px var(--font); color:#fff; background:var(--blue); cursor:pointer; }
+  #card button.ghost { background:rgba(120,120,128,.32); margin-top:8px; }
+  .spin { width:26px; height:26px; margin:0 auto 14px; border-radius:50%; border:3px solid rgba(255,255,255,.16); border-top-color:var(--blue); animation:sp 0.9s linear infinite; }
+  @keyframes sp { to { transform:rotate(360deg); } }
+  #chip { position:fixed; right:16px; top:16px; padding:7px 13px; border-radius:99px; font-size:12.5px; font-weight:600; display:none; align-items:center; gap:8px; z-index:4; }
+  #chip .dot { width:8px; height:8px; border-radius:50%; background:var(--orange); }
+  #chip.final .dot { background:var(--green); }
+  #chip b { color:var(--label2); font-weight:600; font-variant-numeric:tabular-nums; }
+  #title { position:fixed; left:16px; top:16px; padding:7px 13px; border-radius:99px; font-size:12.5px; font-weight:600; z-index:4; max-width:50vw; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  #hud { position:fixed; left:16px; bottom:16px; padding:11px 14px; border-radius:16px; font-size:12px; color:var(--label2); line-height:1.7; z-index:4; }
+  #hud kbd { display:inline-block; min-width:16px; padding:1px 5px; border-radius:5px; background:rgba(120,120,128,.36); color:#fff; font:600 11px var(--font); text-align:center; }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<canvas id="view"></canvas>
+<div id="title" class="glass">Live from Blender</div>
+<div id="chip" class="glass"><span class="dot"></span><span id="chip-t">Moving</span><b id="chip-n"></b></div>
+<div id="hud" class="glass"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> move &nbsp; <kbd>Q</kbd><kbd>E</kbd> down / up<br>Drag = look around &nbsp; <kbd>1</kbd>–<kbd>4</kbd> speed</div>
+<div id="card" class="glass">
+  <div class="spin" id="spin"></div>
+  <h1 id="c-h">Starting …</h1>
+  <div class="big" id="c-big" hidden></div>
+  <p id="c-p">Connecting to the cloud GPU</p>
+  <button id="c-btn" hidden>Reconnect</button>
+</div>
+
+<script src="./config.js?v=1"></script>
+<script>
+(() => {
+  const pid = new URLSearchParams(location.search).get('p');
+  const WS = window.STREAM_WS;
+  const cv = document.getElementById('view'), ctx = cv.getContext('2d');
+  const card = document.getElementById('card'), cH = document.getElementById('c-h'), cP = document.getElementById('c-p'),
+        cBig = document.getElementById('c-big'), cBtn = document.getElementById('c-btn'), spin = document.getElementById('spin');
+  const chip = document.getElementById('chip'), chipT = document.getElementById('chip-t'), chipN = document.getElementById('chip-n');
+
+  let ws = null, pose = null, meta = null, lastBmp = null, state = 'connecting', sendTimer = null, dirty = false;
+  const SPEEDS = [0.7, 1.5, 4.0, 10.0]; let speed = 1.5;
+  const keys = Object.create(null);
+
+  function show(kind, h, p, big) {
+    state = kind; card.hidden = (kind === 'live');
+    spin.hidden = !(kind === 'connecting'); cBig.hidden = (big == null); if (big != null) cBig.textContent = big;
+    cH.textContent = h || ''; cP.textContent = p || '';
+    cBtn.hidden = !(kind === 'ended' || kind === 'idle');
+    cBtn.textContent = kind === 'idle' ? 'Stay connected' : 'Reconnect';
+  }
+  function fit() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    cv.width = Math.round(innerWidth * dpr); cv.height = Math.round(innerHeight * dpr);
+    if (lastBmp) draw(lastBmp);
+    if (ws && ws.readyState === 1) ws.send(JSON.stringify({ t: 'aspect', a: innerWidth / innerHeight }));
+  }
+  function draw(bmp) {
+    const s = Math.max(cv.width / bmp.width, cv.height / bmp.height), w = bmp.width * s, h = bmp.height * s;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(bmp, (cv.width - w) / 2, (cv.height - h) / 2, w, h);
+  }
+  function sendPose() {
+    if (!ws || ws.readyState !== 1 || !pose) return;
+    ws.send(JSON.stringify({ t: 'pose', x: pose.x, y: pose.y, z: pose.z, yaw: pose.yaw, pitch: pose.pitch }));
+    dirty = false;
+  }
+  function touch() {            // Kamera wurde veraendert -> gedrosselt senden
+    dirty = true;
+    if (sendTimer) return;
+    sendTimer = setTimeout(() => { sendTimer = null; if (dirty) sendPose(); }, 70);
+  }
+  function stay() { if (state === 'idle' && ws && ws.readyState === 1) ws.send(JSON.stringify({ t: 'stay' })); }
+
+  function connect() {
+    if (!pid || !WS) { show('ended', 'Not available', !pid ? 'No project in the link.' : 'Streaming is not set up.'); cBtn.hidden = true; return; }
+    show('connecting', 'Starting …', 'Waking up a cloud GPU');
+    chip.style.display = 'none';
+    try { if (ws) ws.close(); } catch (e) {}
+    ws = new WebSocket(WS + '?p=' + encodeURIComponent(pid));
+    ws.binaryType = 'blob';
+    ws.onopen = () => ws.send(JSON.stringify({ t: 'aspect', a: innerWidth / innerHeight }));
+    ws.onmessage = async (ev) => {
+      if (typeof ev.data !== 'string') {
+        const m = meta; let bmp;
+        try { bmp = await createImageBitmap(ev.data); } catch (e) { return; }
+        lastBmp = bmp; draw(bmp);
+        if (state === 'connecting') show('live');
+        if (m) {
+          chip.style.display = 'flex';
+          const fin = m.level >= m.levels;
+          chip.classList.toggle('final', fin);
+          chipT.textContent = m.level === 0 ? 'Moving' : (fin ? 'Final image' : 'Refining');
+          chipN.textContent = m.spp + ' spp · ' + (m.ms / 1000).toFixed(1) + ' s';
+        }
+        return;
+      }
+      let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
+      if (m.t === 'status') { if (state === 'connecting') cP.textContent = m.msg; }
+      else if (m.t === 'ready') { if (pose) sendPose(); else pose = m.pose; }      // nach Reconnect an alter Stelle weiter
+      else if (m.t === 'frame') meta = m;
+      else if (m.t === 'idle') show('idle', 'Still there?', 'The cloud GPU shuts down to save costs.', m.left);
+      else if (m.t === 'awake') show('live');
+      else if (m.t === 'error') show('ended', 'Something went wrong', m.msg || '');
+      else if (m.t === 'bye') { show('ended', m.reason === 'idle' ? 'Paused' : (m.reason === 'limit' ? 'Session ended' : 'Stopped'), m.msg || ''); chip.style.display = 'none'; }
+    };
+    ws.onclose = () => { if (state !== 'ended') { show('ended', 'Disconnected', 'The connection was closed.'); chip.style.display = 'none'; } };
+  }
+
+  // ---- Steuerung (wie im Viewer: ziehen = umsehen, WASD = bewegen)
+  let dragging = false, px = 0, py = 0;
+  cv.addEventListener('pointerdown', (e) => { dragging = true; px = e.clientX; py = e.clientY; cv.setPointerCapture(e.pointerId); cv.classList.add('drag'); stay(); });
+  cv.addEventListener('pointerup', (e) => { dragging = false; cv.classList.remove('drag'); });
+  cv.addEventListener('pointermove', (e) => {
+    if (!dragging || !pose || state !== 'live') return;
+    pose.yaw -= (e.clientX - px) * 0.0035; pose.pitch = Math.max(-1.45, Math.min(1.45, pose.pitch - (e.clientY - py) * 0.0035));
+    px = e.clientX; py = e.clientY; touch();
+  });
+  addEventListener('keydown', (e) => {
+    stay();
+    const d = /^(?:Digit|Numpad)([1-4])$/.exec(e.code); if (d) { speed = SPEEDS[+d[1] - 1]; return; }
+    keys[e.code] = true;
+  });
+  addEventListener('keyup', (e) => { keys[e.code] = false; });
+  addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
+  cBtn.addEventListener('click', () => { if (state === 'idle') stay(); else connect(); });
+  addEventListener('resize', fit);
+
+  let tPrev = performance.now();
+  function tick(t) {
+    const dt = Math.min(0.1, (t - tPrev) / 1000); tPrev = t;
+    if (pose && state === 'live') {
+      const f = (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0), r = (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0), u = (keys.KeyE ? 1 : 0) - (keys.KeyQ ? 1 : 0);
+      if (f || r || u) {
+        const s = speed * (keys.ShiftLeft || keys.ShiftRight ? 2.5 : 1) * dt, cy = Math.cos(pose.yaw), sy = Math.sin(pose.yaw);
+        pose.x += (cy * f + sy * r) * s; pose.y += (sy * f - cy * r) * s; pose.z += u * s; touch();
+      }
+    }
+    requestAnimationFrame(tick);
+  }
+
+  // Projektname anzeigen (rein kosmetisch)
+  if (pid && window.SUPABASE_URL) {
+    fetch(`${window.SUPABASE_URL}/rest/v1/projects?id=eq.${encodeURIComponent(pid)}&select=name`, { headers: { apikey: window.SUPABASE_ANON_KEY, Authorization: 'Bearer ' + window.SUPABASE_ANON_KEY } })
+      .then((r) => r.json()).then((rows) => { if (rows && rows[0]) { document.getElementById('title').textContent = rows[0].name + ' · live from Blender'; document.title = rows[0].name + ' · Live'; } }).catch(() => {});
+  }
+  fit(); requestAnimationFrame(tick); connect();
+})();
+</script>
+</body>
+</html>

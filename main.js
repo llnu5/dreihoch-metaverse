@@ -562,6 +562,8 @@ function startLoad() {
   }).then((r) => r.json()).then((rows) => {
     const p = rows && rows[0];
     if (!p) { loadError('Project not found.'); return; }
+    // Streaming-Projekte (Blender live aus der Cloud) haben eine eigene Seite
+    if (p.type === 'stream') { location.replace('./stream.html' + location.search); return; }
     projectData = p;
     document.title = p.name + ' · 3D Walkthrough';
     // Versions-Query bricht den CDN-/Browser-Cache nach einem Update auf
