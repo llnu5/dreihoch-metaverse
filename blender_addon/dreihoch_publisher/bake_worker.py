@@ -19,7 +19,7 @@ Farbe). Glanz/Spiegelung bleibt Echtzeit im Viewer -> Metalle bleiben Metalle.
 import bpy, bmesh, sys, os, json, time, math, struct, gzip
 import numpy as np
 
-WORKER_VERSION = '0.2'
+WORKER_VERSION = '0.3'
 T0 = time.time()
 
 
@@ -40,6 +40,8 @@ def load_cfg():
         'margin': 2,             # Bake-Margin in Pixeln
         'jpeg_quality': 92,
         'max_tex': 2048,         # Bildtexturen maximal
+        'interior_focus': True,  # Raeume erkennen: Aufloesung dorthin, wo man hinschauen kann; Aussen/Ungesehenes minimal
+        'seeds': [],             # zusaetzliche Standpunkte [x, y, z] (Blender-Koordinaten), z. B. die Startansicht
         'vertex_density': 1000,  # ab so vielen Dreiecken pro m2 -> Licht pro Vertex statt Lightmap (0 = aus)
         'gzip': True,
     }
@@ -204,6 +206,13 @@ def mat_info(mat):
             else: info['cls'] = 'atlas'
         else:
             b = val(bc, [0.8, 0.8, 0.8, 1]); info['base'] = [b[0], b[1], b[2]]
+        # (fast) schwarze Diffusfarbe: die Flaeche zeigt kein diffuses Licht, nur Spiegelung
+        try:
+            if bc is not None and bc.is_linked and bc.links[0].from_node.type == 'RGB':
+                c = bc.links[0].from_node.outputs[0].default_value; info['dark'] = max(c[0], c[1], c[2]) < 0.02
+            elif bc is not None and not bc.is_linked:
+                info['dark'] = max(info['base']) < 0.02
+        except Exception: pass
         st = val(es, 0.0)
         if st > 0 and ec is not None and not ec.is_linked:
             c = val(ec, [1, 1, 1, 1])
@@ -327,6 +336,190 @@ def join(objs, name, coll):
 
 
 # ---------------------------------------------------------------------------- Baking
+
+# ------------------------------------------------------------------ Raum-Erkennung
+# Idee (wie "Importance Volume" in Unreal / "Scale in Lightmap" in Unity, nur automatisch):
+#   1. Von den Kameras aus den begehbaren Raum auf Augenhoehe fluten (Waende/Glas stoppen).
+#   2. Von jedem Standpunkt Strahlen in alle Richtungen (durch Glas hindurch): fuer jede Flaeche
+#      die kleinste Entfernung merken, aus der man sie sehen kann.
+#   3. Texeldichte ~ 1/Entfernung. Nie Gesehenes (Untergeschoss, Aussenseiten) bekommt fast nichts.
+IMP_D_REF = 1.5      # bis zu dieser Entfernung volle Aufloesung
+IMP_S_FAR = 0.2      # gesehene Flaechen nie kleiner als 20 % (linear)
+IMP_S_MIN = 0.03     # nie gesehene Flaechen: 3 % linear = ~1/1000 der Flaeche
+IMP_GLASS = 4.0      # Flaechen hinter Glas zaehlen, als waeren sie 4x so weit weg
+IMP_DARK = 0.4       # Flaechen mit schwarzer Diffusfarbe: 40 % der Aufloesung
+
+
+def subdivide_large_faces(objs, cell=2.0, min_area=6.0):
+    """Sehr grosse Flaechen (Bodenplatten, Grundriss-Ebenen, lange Waende) in ~2-m-Stuecke schneiden.
+    Die Sichtbarkeit wird pro Flaeche gemessen: ohne Teilung bekaeme eine 240-m2-Ebene volle Aufloesung,
+    sobald ein einziger Quadratmeter davon sichtbar ist."""
+    from mathutils import Vector
+    n_obj = 0
+    for o in objs:
+        me = o.data; n = len(me.polygons)
+        if n == 0: continue
+        area = np.empty(n, dtype=np.float64); me.polygons.foreach_get('area', area)
+        sv = o.matrix_world.to_scale(); k = abs(sv.x * sv.y * sv.z) ** (2.0 / 3.0)
+        if float(area.max()) * k < min_area: continue
+        M = o.matrix_world; Mi = M.inverted(); Mt = M.to_3x3().transposed()
+        bb = [M @ Vector(c) for c in o.bound_box]
+        bm = bmesh.new(); bm.from_mesh(me)
+        for ax in range(3):
+            lo = min(v[ax] for v in bb); hi = max(v[ax] for v in bb)
+            x = math.floor(lo / cell) * cell + cell
+            while x < hi - 1e-4:
+                co_w = Vector((0.0, 0.0, 0.0)); co_w[ax] = x
+                no_w = Vector((0.0, 0.0, 0.0)); no_w[ax] = 1.0
+                no_l = (Mt @ no_w)
+                if no_l.length > 1e-12:
+                    bmesh.ops.bisect_plane(bm, geom=bm.verts[:] + bm.edges[:] + bm.faces[:], dist=1e-5,
+                                           plane_co=Mi @ co_w, plane_no=no_l.normalized())
+                x += cell
+        bm.to_mesh(me); bm.free(); me.update(); n_obj += 1
+    return n_obj
+
+
+def interior_importance(buckets, seeds, stats):
+    from collections import deque
+    from mathutils.bvhtree import BVHTree
+    t0 = time.time()
+    order = [(b, o) for b in ('lm', 'vcl', 'vcc', 'metal', 'glass') for o in buckets[b]]
+    verts = []; polys = []; spans = []; glass_spans = []
+    lo = np.array([1e18] * 3); hi = np.array([-1e18] * 3)
+    for b, o in order:
+        me = o.data; nv = len(me.vertices); npoly = len(me.polygons)
+        start = len(polys)
+        if nv and npoly:
+            co = np.empty(nv * 3, dtype=np.float64); me.vertices.foreach_get('co', co)
+            M = np.array(o.matrix_world, dtype=np.float64)
+            co = co.reshape(-1, 3) @ M[:3, :3].T + M[:3, 3]
+            lo = np.minimum(lo, co.min(axis=0)); hi = np.maximum(hi, co.max(axis=0))
+            off = len(verts); verts.extend(co.tolist())
+            polys.extend([tuple(v + off for v in pl.vertices) for pl in me.polygons])
+            if b == 'glass': glass_spans.append((start, npoly))
+        spans.append((start, npoly if (nv and npoly) else 0))
+    if not polys or not seeds: return None
+    bvh = BVHTree.FromPolygons(verts, polys, all_triangles=False, epsilon=0.0)
+    ray = bvh.ray_cast
+    glass = [False] * len(polys)
+    for st, n in glass_spans: glass[st:st + n] = [True] * n
+
+    # 1. begehbaren Raum fluten (Raster 40 cm, auf der Augenhoehe des jeweiligen Standpunkts)
+    g = 0.4; visited = {}; queue = deque()
+    for sd in seeds:
+        k = (int(round(sd[0] / g)), int(round(sd[1] / g)), int(round(sd[2] / 0.5)))
+        if k not in visited: visited[k] = (k[0] * g, k[1] * g, float(sd[2])); queue.append(k)
+    xlo, ylo, xhi, yhi = lo[0] - 1.0, lo[1] - 1.0, hi[0] + 1.0, hi[1] + 1.0
+    while queue and len(visited) < 8000:
+        k = queue.popleft(); x, y, z = visited[k]
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            nk = (k[0] + dx, k[1] + dy, k[2])
+            if nk in visited: continue
+            nx, ny = nk[0] * g, nk[1] * g
+            if not (xlo <= nx <= xhi and ylo <= ny <= yhi): continue
+            if ray((x, y, z), (dx, dy, 0.0), g)[2] is not None: continue          # Wand, Glas oder Moebel im Weg
+            if ray((nx, ny, z), (0.0, 0.0, -1.0), 3.0)[2] is None: continue        # kein Boden darunter -> draussen
+            if ray((nx, ny, z), (0.0, 0.0, 1.0), 15.0)[2] is None: continue        # keine Decke darueber -> draussen
+            visited[nk] = (nx, ny, z); queue.append(nk)
+    pts = list(visited.values()) + [tuple(float(c) for c in sd) for sd in seeds]
+    max_vp = 400
+    if len(pts) > max_vp:
+        step = len(pts) / float(max_vp); pts = [pts[int(i * step)] for i in range(max_vp)]
+
+    # 2. Sichtbarkeit: kleinste Seh-Entfernung pro Flaeche
+    D = 1500; ga = math.pi * (3.0 - math.sqrt(5.0)); dirs = []
+    for i in range(D):
+        zz = 1.0 - 2.0 * (i + 0.5) / D; r = math.sqrt(max(0.0, 1.0 - zz * zz))
+        dirs.append((math.cos(ga * i) * r, math.sin(ga * i) * r, zz))
+    dmin = [1e9] * len(polys)
+    for o0 in pts:
+        for d in dirs:
+            o = o0; acc = 0.0
+            for _ in range(4):                                   # bis zu 3 Glasscheiben durchdringen
+                loc, _n, idx, dist = ray(o, d)
+                if idx is None: break
+                if glass[idx]:
+                    acc += dist + 2e-3; o = (loc[0] + d[0] * 2e-3, loc[1] + d[1] * 2e-3, loc[2] + d[2] * 2e-3); continue
+                t = acc + dist
+                if acc > 0.0: t *= IMP_GLASS                    # nur durch Glas gesehen = draussen -> stark herunterstufen
+                if t < dmin[idx]: dmin[idx] = t
+                break
+
+    # 3. Gewicht pro Flaeche als Attribut an die Lightmap-Objekte (ueberlebt Join + Verschweissen)
+    weighted = {}; a_tot = a_seen = a_w = 0.0
+    for (b, o), (st, n) in zip(order, spans):
+        if b != 'lm' or n == 0: continue
+        me = o.data
+        d = np.array(dmin[st:st + n], dtype=np.float64); hit = d < 1e8
+        sc_ = np.where(hit, np.clip(IMP_D_REF / np.maximum(d, 1e-3), IMP_S_FAR, 1.0), IMP_S_MIN)
+        area = np.empty(n, dtype=np.float64); me.polygons.foreach_get('area', area)
+        sv = o.matrix_world.to_scale(); area *= abs(sv.x * sv.y * sv.z) ** (2.0 / 3.0)
+        if hit.any() and area.sum() < 2.0: sc_ = np.maximum(sc_, IMP_S_FAR)      # kleines, teils gesehenes Objekt: nichts fast weglassen
+        # schwarze Diffusfarbe (z. B. polierter Boden): Lightmap und Albedo sind dort ohnehin schwarz,
+        # nur die Roughness zaehlt -> deutlich weniger Aufloesung noetig
+        dark = [bool(m is not None and mat_info(m).get('dark')) for m in me.materials]
+        if any(dark):
+            mi = np.empty(n, dtype=np.int32); me.polygons.foreach_get('material_index', mi)
+            dk = np.array(dark, dtype=bool)[np.clip(mi, 0, len(dark) - 1)]
+            sc_ = np.where(dk, np.maximum(sc_ * IMP_DARK, IMP_S_MIN), sc_)
+        at = me.attributes.get('dh_imp') or me.attributes.new('dh_imp', 'FLOAT', 'FACE')
+        at.data.foreach_set('value', sc_.astype(np.float32))
+        w = float((area * sc_ * sc_).sum()); weighted[o.name] = w
+        a_tot += float(area.sum()); a_seen += float(area[hit].sum()); a_w += w
+    stats['focus'] = {'cells': len(visited), 'viewpoints': len(pts), 'rays': len(pts) * D, 'seeds': len(seeds),
+                      'area_m2': round(a_tot, 1), 'seen_m2': round(a_seen, 1), 'weighted_m2': round(a_w, 1),
+                      's': round(time.time() - t0, 1)}
+    return weighted
+
+
+def apply_importance(ob, res, margin_px):
+    """UV-Inseln nach ihrem Gewicht skalieren und neu packen -> Texel wandern zu den sichtbaren Flaechen."""
+    me = ob.data
+    at = me.attributes.get('dh_imp')
+    if at is None or at.domain != 'FACE': return 0
+    from bpy_extras import mesh_utils
+    npoly = len(me.polygons); nl = len(me.loops)
+    imp = np.empty(npoly, dtype=np.float32); at.data.foreach_get('value', imp)
+    lay = me.uv_layers['LM']; me.uv_layers.active = lay
+    uv = np.empty(nl * 2, dtype=np.float32)
+    try: lay.uv.foreach_get('vector', uv)
+    except Exception: lay.data.foreach_get('uv', uv)
+    uv = uv.reshape(-1, 2)
+    ls = np.empty(npoly, dtype=np.int64); me.polygons.foreach_get('loop_start', ls)
+    lt = np.empty(npoly, dtype=np.int64); me.polygons.foreach_get('loop_total', lt)
+    area = np.empty(npoly, dtype=np.float64); me.polygons.foreach_get('area', area)
+    n_small = 0
+
+    def scale(faces, sc_):
+        idx = np.concatenate([np.arange(ls[i], ls[i] + lt[i]) for i in faces])
+        c = uv[idx].mean(axis=0); uv[idx] = c + (uv[idx] - c) * sc_
+
+    for isl in mesh_utils.mesh_linked_uv_islands(me):
+        pidx = np.asarray(isl, dtype=np.int64); v = imp[pidx]
+        seen = v > IMP_S_FAR + 0.01
+        # Insel entlang der Sichtbarkeitsgrenze trennen: der gesehene Teil bleibt gross, der Rest
+        # (nie gesehen / nur durch Glas) wird als eigene Mini-Insel abgespalten
+        if seen.any() and (~seen).any() and float(area[pidx[~seen]].sum()) > 0.25:
+            sa = float(v[seen].max()); sb = float(v[~seen].max())
+            if sa < 0.999: scale(pidx[seen].tolist(), sa)
+            scale(pidx[~seen].tolist(), sb); n_small += 1
+            continue
+        sc_ = float(v.max())                               # sonst: Insel so gross wie ihre wichtigste Flaeche es braucht
+        if sc_ >= 0.999: continue
+        scale(isl, sc_); n_small += 1
+    try: lay.uv.foreach_set('vector', uv.ravel())
+    except Exception: lay.data.foreach_set('uv', uv.ravel())
+    me.update()
+    activate(ob)
+    bpy.ops.object.mode_set(mode='EDIT')
+    bpy.ops.mesh.select_all(action='SELECT')
+    m = float(margin_px) / float(res)
+    try: bpy.ops.uv.pack_islands(rotate=True, scale=True, margin_method='FRACTION', margin=m, shape_method='AABB')
+    except TypeError: bpy.ops.uv.pack_islands(rotate=True, margin=m)
+    bpy.ops.object.mode_set(mode='OBJECT')
+    return n_small
+
 
 def weld(ob, dist=1e-4):
     """Unverschweisste (Rhino-)Meshes verschweissen: ohne gemeinsame Vertices waere JEDE Flaeche
@@ -829,9 +1022,22 @@ def main():
 
     # --- 4. Atlas-Gruppen (nach Flaeche balanciert) + Join
     n_atlas = max(1, int(cfg['n_atlas']))
-    groups = [[] for _ in range(n_atlas)]; garea = [0.0] * n_atlas
-    for a, o in sorted(((world_area(o), o) for o in buckets['lm']), key=lambda x: -x[0]):
-        i = garea.index(min(garea)); groups[i].append(o); garea[i] += a
+    weighted = None
+    if cfg.get('interior_focus', True):
+        emit('focus', 'Finding rooms and visible surfaces ...', 15)
+        seeds = [list(o.matrix_world.translation) for o in sc.objects if o.type == 'CAMERA']
+        seeds += [list(x) for x in (cfg.get('seeds') or []) if len(x) == 3]
+        try:
+            if seeds: stats['subdivided'] = subdivide_large_faces(buckets['lm'])
+            weighted = interior_importance(buckets, seeds, stats)
+        except Exception as e: emit('warn', 'room detection failed (%s) - using uniform resolution' % e)
+        if weighted is None: stats['focus'] = stats.get('focus') or {'off': 'no cameras / start view found'}
+    groups = [[] for _ in range(n_atlas)]; garea = [0.0] * n_atlas; gw = [0.0] * n_atlas
+    # nach GEWICHTETER Flaeche balancieren: jeder Atlas packt fuer sich auf volle Groesse, die Dichte
+    # stimmt zwischen den Atlanten nur, wenn alle gleich viel wichtige Flaeche tragen
+    for a, w, o in sorted(((world_area(o), (weighted.get(o.name, 0.0) if weighted else world_area(o)), o)
+                           for o in buckets['lm']), key=lambda x: -x[1]):
+        i = gw.index(min(gw)); groups[i].append(o); garea[i] += a; gw[i] += w
     groups = [g for g in groups if g]
     emit('join', 'Joining meshes ...', 16)
     lm_objs = [join(g, 'DH_LM_%d' % i, coll) for i, g in enumerate(groups)]
@@ -840,12 +1046,14 @@ def main():
     metal_ob = join(buckets['metal'], 'DH_METAL', coll) if buckets['metal'] else None
     glass_ob = join(buckets['glass'], 'DH_GLASS', coll) if buckets['glass'] else None
     stats['lm_area_m2'] = round(sum(garea), 1)
-    stats['texel_cm'] = round(100.0 * math.sqrt(max(1e-9, sum(garea)) / (len(lm_objs) * res * res * 0.6)), 2)
+    stats['texel_cm'] = round(100.0 * math.sqrt(max(1e-9, sum(gw)) / (len(lm_objs) * res * res * 0.6)), 2)   # in den wichtigen Bereichen
+    stats['texel_cm_uniform'] = round(100.0 * math.sqrt(max(1e-9, sum(garea)) / (len(lm_objs) * res * res * 0.6)), 2)
 
     # --- 5. Lightmap-UV
     for i, ob in enumerate(lm_objs):
         emit('unwrap', 'Unwrapping lightmap UVs %d/%d (%d faces) ...' % (i + 1, len(lm_objs), len(ob.data.polygons)), 18 + 8 * i / len(lm_objs))
         t = time.time(); n0, n1 = weld(ob); unwrap_lightmap(ob, res, margin + 1)
+        if weighted is not None: stats.setdefault('islands_shrunk', []).append(apply_importance(ob, res, margin + 1))
         stats.setdefault('unwrap_s', []).append(round(time.time() - t, 1))
         stats.setdefault('weld', []).append([n0, n1])
 

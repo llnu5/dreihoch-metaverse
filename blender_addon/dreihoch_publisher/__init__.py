@@ -11,7 +11,7 @@ Der Bake laeuft in einem HINTERGRUND-Blender auf einer Kopie der Datei
 bl_info = {
     "name": "Dreihoch Metaverse Publisher",
     "author": "Dreihoch",
-    "version": (0, 3, 1),
+    "version": (0, 4, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N) > Dreihoch",
     "description": "Bake lighting with Cycles and publish the scene to the Dreihoch Metaverse web viewer",
@@ -22,7 +22,7 @@ import bpy, os, json, uuid, time, threading, subprocess, tempfile, shutil
 import urllib.request, urllib.error, urllib.parse, http.client
 from bpy.props import StringProperty, EnumProperty, PointerProperty, BoolProperty
 
-ADDON_VERSION = '0.3.1'   # bei jeder Aenderung erhoehen -> im Panel sichtbar
+ADDON_VERSION = '0.4'   # bei jeder Aenderung erhoehen -> im Panel sichtbar
 
 SUPABASE_URL = 'https://static.63.89.13.49.clients.your-server.de'   # self-hosted (Hetzner / dreihoch-ops)
 SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoiYW5vbiIsImlzcyI6InN1cGFiYXNlIiwiaWF0IjoxNzkyNDA2NDM4LCJleHAiOjE5NTAwODY0Mzh9.Muyz13I6F-ZRs3Waez3lGAEqtBjM41QZhumgr5A-CSY'
@@ -237,6 +237,9 @@ class DH_Props(bpy.types.PropertyGroup):
     poly_budget: EnumProperty(name='Polygons', default='500000', items=[
         ('250000', '250k', ''), ('500000', '500k', ''), ('1000000', '1M', ''), ('2000000', '2M', ''), ('0', 'Unlimited', ''),
     ])
+    interior_focus: BoolProperty(name='Focus on rooms', default=True,
+                                 description='Find the rooms around your cameras and the current view and spend the texture '
+                                             'resolution on what can be seen from there. Outside and unseen surfaces get almost none')
     project_id: StringProperty(default='')       # Verknuepfung: welches Online-Projekt gehoert zu dieser Datei
     project_name: StringProperty(default='')
     last_url: StringProperty(default='')
@@ -445,7 +448,10 @@ class DH_OT_publish(bpy.types.Operator):
         except Exception as e:
             shutil.rmtree(work, ignore_errors=True)
             self.report({'ERROR'}, 'Could not save a working copy: %s' % e); return {'CANCELLED'}
-        cfg = dict(QUALITY[s.quality])
+        # Startansicht als zusaetzlicher Standpunkt fuer die Raum-Erkennung (Viewer-Koordinaten -> Blender)
+        seeds = [[cam['pos'][0], -cam['pos'][2], cam['pos'][1]]] if cam else []
+        focus = {'interior_focus': bool(s.interior_focus), 'seeds': seeds}
+        cfg = dict(QUALITY[s.quality]); cfg.update(focus)
         cfg.update({'out': os.path.join(work, 'model.glb'), 'work_dir': work, 'device': s.device,
                     'poly_budget': int(s.poly_budget)})
         cfg_path = os.path.join(work, 'config.json')
@@ -460,7 +466,7 @@ class DH_OT_publish(bpy.types.Operator):
                     'pid': pid, 'name': name, 'stats': None, 'cancel': False, 'work': work, 't0': time.time(),
                     'where': 'cloud' if cloud else 'local'})
         if cloud:
-            ccfg = dict(QUALITY[s.quality]); ccfg['poly_budget'] = int(s.poly_budget)
+            ccfg = dict(QUALITY[s.quality]); ccfg['poly_budget'] = int(s.poly_budget); ccfg.update(focus)
             threading.Thread(target=_run_cloud_job, daemon=True,
                              args=(bpy.app.binary_path, blend, ccfg, row, base, token, str(uuid.uuid4()))).start()
         else:
@@ -555,7 +561,7 @@ class DH_PT_panel(bpy.types.Panel):
 
         box = lay.box(); col = box.column(align=True); col.enabled = not running
         col.use_property_split = True; col.use_property_decorate = False
-        col.prop(s, 'quality'); col.prop(s, 'device'); col.prop(s, 'poly_budget')
+        col.prop(s, 'quality'); col.prop(s, 'device'); col.prop(s, 'poly_budget'); col.prop(s, 'interior_focus')
         sub = box.column(align=True); sub.scale_y = 0.75; sub.active = False
         sub.label(text='Exports everything that renders', icon='RESTRICT_RENDER_OFF')
         sub.label(text='Start view = this viewport', icon='VIEW_CAMERA')
