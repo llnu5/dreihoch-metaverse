@@ -5,6 +5,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { OBJLoader } from 'three/addons/loaders/OBJLoader.js';
 import { MTLLoader } from 'three/addons/loaders/MTLLoader.js';
 import { Rhino3dmLoader } from 'three/addons/loaders/3DMLoader.js';
+import { Reflector } from 'three/addons/objects/Reflector.js';
 
 // ---------------------------------------------------------------------------
 //  Szene, Kamera, Renderer
@@ -237,6 +238,45 @@ async function loadRhinoGLB(url, has2d) {
 //  Bestrahlung; Glanz/Spiegelung bleibt Echtzeit -> Metall bleibt Metall.
 // ---------------------------------------------------------------------------
 let bakedInfo = null;
+// Planar-Spiegel: Flaechen mit Material "Spiegel"/"Mirror", die eben und gross genug sind (vom
+// Blender-Plugin erkannt, max. 3). Jede rendert die Szene einmal gespiegelt -> exakt und scharf.
+let bakedMirrors = [];
+let mirrorBusy = false;      // keine Spiegel-im-Spiegel-Kaskade (wuerde die Renderzahl vervielfachen)
+function buildBakedMirrors(root, list) {
+  const dpr = renderer.getPixelRatio();
+  const tw = Math.min(2048, Math.round(window.innerWidth * dpr * 0.75)), th = Math.min(2048, Math.round(window.innerHeight * dpr * 0.75));
+  for (const m of list.slice(0, 3)) {
+    try {
+      const t = m.tris || []; if (t.length < 6) continue;
+      const pos = new Float32Array((t.length / 2) * 3), nor = new Float32Array((t.length / 2) * 3);
+      for (let i = 0, j = 0; i < t.length; i += 2, j += 3) { pos[j] = t[i]; pos[j + 1] = t[i + 1]; pos[j + 2] = 0; nor[j + 2] = 1; }
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.BufferAttribute(pos, 3)); g.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
+      g.computeBoundingSphere(); g.computeBoundingBox();
+      const r = new Reflector(g, { textureWidth: tw, textureHeight: th, clipBias: 0.003 });
+      r.material.side = THREE.DoubleSide;
+      // Standard-Reflector mischt ein (im linearen Farbraum zu dunkles) Grau hinein -> Spiegelbild direkt
+      // ausgeben, nur leicht abgedunkelt wie ein echter Spiegel
+      r.material.fragmentShader = r.material.fragmentShader.replace('gl_FragColor = vec4( blendOverlay( base.rgb, color ), 1.0 );', 'gl_FragColor = vec4( base.rgb * 0.93, 1.0 );');
+      // Der Spiegel liegt 4 mm vor der Original-Flaeche. Mit Post-Processing ist der Tiefenpuffer nur
+      // 16 Bit genau -> ab ~2 m gewann die Original-Flaeche (Probe-Spiegelung). Polygon-Offset zieht
+      // den Spiegel in der Tiefe verlaesslich nach vorn, unabhaengig von der Entfernung.
+      r.material.polygonOffset = true; r.material.polygonOffsetFactor = -2; r.material.polygonOffsetUnits = -16;
+      r.material.needsUpdate = true;
+      const U = new THREE.Vector3(...m.u), V = new THREE.Vector3(...m.v), N = new THREE.Vector3(...m.n);
+      const O = new THREE.Vector3(...m.origin).addScaledVector(N, 0.004);      // 4 mm vor der Spiegelflaeche
+      r.matrix.makeBasis(U, V, N).setPosition(O); r.matrixAutoUpdate = false;
+      r.name = 'dh-mirror'; r.userData.isMirror = true;
+      const inner = r.onBeforeRender;
+      r.onBeforeRender = function (rn, sc, cam) {
+        if (mirrorBusy) return;
+        mirrorBusy = true;
+        try { inner.call(this, rn, sc, cam); } finally { mirrorBusy = false; }
+      };
+      root.add(r); bakedMirrors.push(r);
+    } catch (e) { console.warn('[baked] mirror failed', e); }
+  }
+}
 let bakedWorld = null;       // Blender-Welt (HDRI/Himmel) als HDR-Equirect -> Hintergrund + Spiegelungen
 // Panorama ist log-kodiert im GLB (wie die Lightmap) -> hier zu einer HDR-Textur dekodieren
 async function loadBakedWorld(gltf, w) {
@@ -337,6 +377,7 @@ function processRhinoGLB(root, has2d) {
     const showScan = scanStartMode === 'scan';
     cadGroup.visible = !showScan; scanGroup.visible = showScan;
   }
+  if (bakedInfo && Array.isArray(bakedInfo.mirrors) && bakedInfo.mirrors.length) buildBakedMirrors(root, bakedInfo.mirrors);
   root.rotateX(-Math.PI / 2);          // einmalige Drehung (Rhino Z-up -> Y-up), NACH dem Umhängen
   finishLoad(root);
   if (scanGroup) setupScanSwitch();
@@ -792,6 +833,7 @@ window.viewer = {
   setFrameCallback: (fn) => { frameCallbacks.push(fn); }, // additiv (Rückwärtskompatibilität)
   isLit: () => litModel,
   isBaked: () => bakedInfo,
+  getBakedMirrors: () => bakedMirrors,                     // Planar-Spiegel (Reflector-Meshes)
   getBakedWorld: () => bakedWorld,                         // HDR-Equirect der Blender-Welt oder null                                // gebackenes Blender-Projekt (Lightmaps) oder null
   getBounds: () => ({ center: modelCenter.clone(), radius: modelRadius, box: modelBox.clone() }),
   getProject: () => projectData,

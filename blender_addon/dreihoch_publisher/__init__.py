@@ -11,18 +11,18 @@ Der Bake laeuft in einem HINTERGRUND-Blender auf einer Kopie der Datei
 bl_info = {
     "name": "Dreihoch Metaverse Publisher",
     "author": "Dreihoch",
-    "version": (0, 4, 0),
+    "version": (0, 5, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N) > Dreihoch",
     "description": "Bake lighting with Cycles and publish the scene to the Dreihoch Metaverse web viewer",
     "category": "Import-Export",
 }
 
-import bpy, os, json, uuid, time, threading, subprocess, tempfile, shutil
+import bpy, bmesh, os, json, uuid, time, threading, subprocess, tempfile, shutil
 import urllib.request, urllib.error, urllib.parse, http.client
 from bpy.props import StringProperty, EnumProperty, PointerProperty, BoolProperty
 
-ADDON_VERSION = '0.4'   # bei jeder Aenderung erhoehen -> im Panel sichtbar
+ADDON_VERSION = '0.5'   # bei jeder Aenderung erhoehen -> im Panel sichtbar
 
 SUPABASE_URL = 'https://static.63.89.13.49.clients.your-server.de'   # self-hosted (Hetzner / dreihoch-ops)
 SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoiYW5vbiIsImlzcyI6InN1cGFiYXNlIiwiaWF0IjoxNzkyNDA2NDM4LCJleHAiOjE5NTAwODY0Mzh9.Muyz13I6F-ZRs3Waez3lGAEqtBjM41QZhumgr5A-CSY'
@@ -237,9 +237,12 @@ class DH_Props(bpy.types.PropertyGroup):
     poly_budget: EnumProperty(name='Polygons', default='500000', items=[
         ('250000', '250k', ''), ('500000', '500k', ''), ('1000000', '1M', ''), ('2000000', '2M', ''), ('0', 'Unlimited', ''),
     ])
-    interior_focus: BoolProperty(name='Focus on rooms', default=True,
-                                 description='Find the rooms around your cameras and the current view and spend the texture '
-                                             'resolution on what can be seen from there. Outside and unseen surfaces get almost none')
+    scene_mode: EnumProperty(name='Scene', default='INTERIOR', items=[
+        ('INTERIOR', 'Interior', 'Rooms are found (room markers, or cameras and the current view). Texture resolution goes to what '
+                                 'can be seen from inside, outside surfaces get almost none. One fixed reflection probe per room'),
+        ('EXTERIOR', 'Exterior', 'Even texture resolution everywhere. One reflection probe that follows the camera'),
+        ('BOTH', 'Both', 'Inside and outside matter: even texture resolution, reflection probe follows the camera'),
+    ])
     project_id: StringProperty(default='')       # Verknuepfung: welches Online-Projekt gehoert zu dieser Datei
     project_name: StringProperty(default='')
     last_url: StringProperty(default='')
@@ -450,7 +453,7 @@ class DH_OT_publish(bpy.types.Operator):
             self.report({'ERROR'}, 'Could not save a working copy: %s' % e); return {'CANCELLED'}
         # Startansicht als zusaetzlicher Standpunkt fuer die Raum-Erkennung (Viewer-Koordinaten -> Blender)
         seeds = [[cam['pos'][0], -cam['pos'][2], cam['pos'][1]]] if cam else []
-        focus = {'interior_focus': bool(s.interior_focus), 'seeds': seeds}
+        focus = {'scene_mode': s.scene_mode, 'seeds': seeds}
         cfg = dict(QUALITY[s.quality]); cfg.update(focus)
         cfg.update({'out': os.path.join(work, 'model.glb'), 'work_dir': work, 'device': s.device,
                     'poly_budget': int(s.poly_budget)})
@@ -520,6 +523,39 @@ class DH_OT_cloud_refresh(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class DH_OT_add_room(bpy.types.Operator):
+    bl_idname = 'dreihoch.add_room'; bl_label = 'Add room marker'
+    bl_description = ('Add a room marker at the 3D cursor and move it into the middle of a room. Markers define the rooms: '
+                      'texture resolution goes to what can be seen from them, and each gets its own reflection probe. '
+                      'Without markers, rooms are found automatically from the cameras')
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        from mathutils import Matrix
+        H = 1.5                                            # Kugel = Augenhoehe, Ring = Boden
+        me = bpy.data.meshes.new('DH_Room')
+        bm = bmesh.new()
+        bmesh.ops.create_icosphere(bm, subdivisions=2, radius=0.16)
+        bmesh.ops.create_circle(bm, segments=40, radius=0.55, matrix=Matrix.Translation((0, 0, -H)))
+        bmesh.ops.create_circle(bm, segments=24, radius=0.28, matrix=Matrix.Translation((0, 0, -H)))
+        a = bm.verts.new((0, 0, -0.16)); b = bm.verts.new((0, 0, -H)); bm.edges.new((a, b))        # Stab
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):                                           # Kreuz am Boden
+            p = bm.verts.new((dx * 0.28, dy * 0.28, -H)); q = bm.verts.new((dx * 0.75, dy * 0.75, -H)); bm.edges.new((p, q))
+        bm.to_mesh(me); bm.free()
+        ob = bpy.data.objects.new('DH_Room', me)
+        ob['dh_room'] = True
+        ob.hide_render = True                               # wird weder gerendert noch exportiert
+        ob.display_type = 'WIRE'; ob.show_in_front = True; ob.show_name = True
+        ob.color = (1.0, 0.72, 0.1, 1.0)
+        c = context.scene.cursor.location
+        ob.location = (c.x, c.y, c.z + H)                   # Cursor auf den Boden setzen -> Kugel auf Augenhoehe
+        context.scene.collection.objects.link(ob)
+        for o in context.view_layer.objects: o.select_set(False)
+        ob.select_set(True); context.view_layer.objects.active = ob
+        self.report({'INFO'}, 'Room marker added at the 3D cursor - move it into the middle of the room (G)')
+        return {'FINISHED'}
+
+
 class DH_OT_unlink(bpy.types.Operator):
     bl_idname = 'dreihoch.unlink'; bl_label = 'Unlink'
     bl_description = 'Forget which online project belongs to this file (the online project is not deleted)'
@@ -561,7 +597,12 @@ class DH_PT_panel(bpy.types.Panel):
 
         box = lay.box(); col = box.column(align=True); col.enabled = not running
         col.use_property_split = True; col.use_property_decorate = False
-        col.prop(s, 'quality'); col.prop(s, 'device'); col.prop(s, 'poly_budget'); col.prop(s, 'interior_focus')
+        col.prop(s, 'quality'); col.prop(s, 'device'); col.prop(s, 'poly_budget'); col.prop(s, 'scene_mode')
+        if s.scene_mode == 'INTERIOR':
+            n_rooms = sum(1 for o in context.scene.objects if o.get('dh_room'))
+            rr = box.row(align=True)
+            rr.label(text=('Rooms: %d marker%s' % (n_rooms, '' if n_rooms == 1 else 's')) if n_rooms else 'Rooms: automatic', icon='HOME')
+            rr.operator('dreihoch.add_room', text='Add', icon='ADD')
         sub = box.column(align=True); sub.scale_y = 0.75; sub.active = False
         sub.label(text='Exports everything that renders', icon='RESTRICT_RENDER_OFF')
         sub.label(text='Start view = this viewport', icon='VIEW_CAMERA')
@@ -624,7 +665,7 @@ def _wrap(text, n):
     return out[:6]
 
 
-CLASSES = (DH_Preferences, DH_Props, DH_OT_refresh, DH_OT_publish, DH_OT_cancel, DH_OT_cloud_refresh, DH_OT_unlink, DH_PT_panel)
+CLASSES = (DH_Preferences, DH_Props, DH_OT_refresh, DH_OT_publish, DH_OT_cancel, DH_OT_cloud_refresh, DH_OT_add_room, DH_OT_unlink, DH_PT_panel)
 
 
 def _load_projects_async():

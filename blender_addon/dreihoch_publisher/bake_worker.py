@@ -19,7 +19,7 @@ Farbe). Glanz/Spiegelung bleibt Echtzeit im Viewer -> Metalle bleiben Metalle.
 import bpy, bmesh, sys, os, json, time, math, struct, gzip
 import numpy as np
 
-WORKER_VERSION = '0.3'
+WORKER_VERSION = '0.5'
 T0 = time.time()
 
 
@@ -40,6 +40,8 @@ def load_cfg():
         'margin': 2,             # Bake-Margin in Pixeln
         'jpeg_quality': 92,
         'max_tex': 2048,         # Bildtexturen maximal
+        'scene_mode': 'INTERIOR',  # INTERIOR: Raeume erkennen (Aufloesung + feste Probes) | EXTERIOR | BOTH: gleichmaessig, mitlaufende Probe
+        'max_mirrors': 3,        # Planar-Spiegel (Material heisst Spiegel/Mirror), jede kostet ein zusaetzliches Rendern
         'interior_focus': True,  # Raeume erkennen: Aufloesung dorthin, wo man hinschauen kann; Aussen/Ungesehenes minimal
         'seeds': [],             # zusaetzliche Standpunkte [x, y, z] (Blender-Koordinaten), z. B. die Startansicht
         'vertex_density': 1000,  # ab so vielen Dreiecken pro m2 -> Licht pro Vertex statt Lightmap (0 = aus)
@@ -380,7 +382,18 @@ def subdivide_large_faces(objs, cell=2.0, min_area=6.0):
     return n_obj
 
 
-def interior_importance(buckets, seeds, stats):
+IMP_S_OUT = 0.06     # gesehen, aber ausserhalb der Raeume (draussen / Nebenraum durch die Tuer): 6 % linear
+FOCUS_CTX = {}       # BVH + Raeume der Raum-Erkennung (fuer Probes und Spiegel)
+
+
+def interior_importance(buckets, seeds, markers, stats):
+    """Raeume finden und pro Flaeche bestimmen, wie viel Lightmap-Aufloesung sie braucht.
+
+    Raum = begehbare Flaeche (Augenhoehe: Boden darunter, Decke darueber, Waende/Glas stoppen), die
+    zusaetzlich in ~2,3 m Hoehe zusammenhaengt. Dort stoppen Tuerstuerze - ein Raum endet also an der
+    Tuer, auch wenn man hindurchgehen kann; Moebel trennen dagegen nicht.
+    Mit Markern zaehlen NUR die Raeume, in denen ein Marker steht. Alles ausserhalb der Raeume
+    (draussen, Nebenraeume) wird hart heruntergestuft, auch wenn man es durch Tuer/Fenster sieht."""
     from collections import deque
     from mathutils.bvhtree import BVHTree
     t0 = time.time()
@@ -404,35 +417,73 @@ def interior_importance(buckets, seeds, stats):
     ray = bvh.ray_cast
     glass = [False] * len(polys)
     for st, n in glass_spans: glass[st:st + n] = [True] * n
+    N4 = ((1, 0), (-1, 0), (0, 1), (0, -1))
 
-    # 1. begehbaren Raum fluten (Raster 40 cm, auf der Augenhoehe des jeweiligen Standpunkts)
-    g = 0.4; visited = {}; queue = deque()
+    # 1. begehbare Flaeche fluten (Raster 40 cm, eine Schicht pro Geschoss)
+    g = 0.4; cells = {}; queue = deque()
+
+    def key_of(pt): return (int(round(pt[0] / g)), int(round(pt[1] / g)), int(round(pt[2] / 2.0)))
     for sd in seeds:
-        k = (int(round(sd[0] / g)), int(round(sd[1] / g)), int(round(sd[2] / 0.5)))
-        if k not in visited: visited[k] = (k[0] * g, k[1] * g, float(sd[2])); queue.append(k)
+        k = key_of(sd)
+        if k not in cells: cells[k] = (k[0] * g, k[1] * g, float(sd[2])); queue.append(k)
     xlo, ylo, xhi, yhi = lo[0] - 1.0, lo[1] - 1.0, hi[0] + 1.0, hi[1] + 1.0
-    while queue and len(visited) < 8000:
-        k = queue.popleft(); x, y, z = visited[k]
-        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+    head = {}                                            # freie Hoehe ueber der Augenhoehe
+    while queue and len(cells) < 8000:
+        k = queue.popleft(); x, y, z = cells[k]
+        for dx, dy in N4:
             nk = (k[0] + dx, k[1] + dy, k[2])
-            if nk in visited: continue
+            if nk in cells: continue
             nx, ny = nk[0] * g, nk[1] * g
             if not (xlo <= nx <= xhi and ylo <= ny <= yhi): continue
             if ray((x, y, z), (dx, dy, 0.0), g)[2] is not None: continue          # Wand, Glas oder Moebel im Weg
             if ray((nx, ny, z), (0.0, 0.0, -1.0), 3.0)[2] is None: continue        # kein Boden darunter -> draussen
-            if ray((nx, ny, z), (0.0, 0.0, 1.0), 15.0)[2] is None: continue        # keine Decke darueber -> draussen
-            visited[nk] = (nx, ny, z); queue.append(nk)
-    pts = list(visited.values()) + [tuple(float(c) for c in sd) for sd in seeds]
+            up = ray((nx, ny, z), (0.0, 0.0, 1.0), 15.0)
+            if up[2] is None: continue                                              # keine Decke darueber -> draussen
+            cells[nk] = (nx, ny, z); head[nk] = up[3]; queue.append(nk)
+
+    # 2. Raeume: Zusammenhang in ~2,3 m Hoehe (Tuerstuerze trennen)
+    def lift(k):
+        return min(0.9, max(0.2, head.get(k, 0.9) - 0.15))
+    comp = {}; rooms = []
+    for k0 in cells:
+        if k0 in comp: continue
+        rid = len(rooms); comp[k0] = rid; members = [k0]; q = deque([k0])
+        while q:
+            k = q.popleft(); x, y, z = cells[k]; zl = z + lift(k)
+            for dx, dy in N4:
+                nk = (k[0] + dx, k[1] + dy, k[2])
+                if nk not in cells or nk in comp: continue
+                h = min(zl, cells[nk][2] + lift(nk))
+                if ray((x, y, h), (dx, dy, 0.0), g)[2] is not None: continue       # Sturz/Wand trennt die Raeume
+                comp[nk] = rid; members.append(nk); q.append(nk)
+        rooms.append(members)
+
+    def nearest_cell(pt):
+        k = key_of(pt)
+        if k in cells: return k
+        return min(cells, key=lambda c: (cells[c][0] - pt[0]) ** 2 + (cells[c][1] - pt[1]) ** 2 + (cells[c][2] - pt[2]) ** 2)
+    # Mit Markern zaehlen nur deren Raeume; sonst alle Raeume ab ~3 m2 (kleine Reste gehoeren zum Flur o. ae.)
+    if markers: keep = sorted({comp[nearest_cell(m)] for m in markers})
+    else:
+        keep = [i for i, r in enumerate(rooms) if len(r) >= 20] or [max(range(len(rooms)), key=lambda i: len(rooms[i]))]
+    in_room = [k for i in keep for k in rooms[i]]
+    foot = set()                                         # Grundflaeche der Raeume, um ~0,8 m erweitert (Waende gehoeren dazu)
+    for k in in_room:
+        for dx in (-2, -1, 0, 1, 2):
+            for dy in (-2, -1, 0, 1, 2): foot.add((k[0] + dx, k[1] + dy))
+    FOCUS_CTX.update(bvh=bvh, cells=cells, g=g, rooms=[rooms[i] for i in keep], head=head)
+
+    pts = [cells[k] for k in in_room] + [tuple(float(c) for c in sd) for sd in (markers or seeds)]
     max_vp = 400
     if len(pts) > max_vp:
         step = len(pts) / float(max_vp); pts = [pts[int(i * step)] for i in range(max_vp)]
 
-    # 2. Sichtbarkeit: kleinste Seh-Entfernung pro Flaeche
+    # 3. Sichtbarkeit: kleinste Seh-Entfernung pro Flaeche (1e6 = gesehen, liegt aber ausserhalb der Raeume)
     D = 1500; ga = math.pi * (3.0 - math.sqrt(5.0)); dirs = []
     for i in range(D):
         zz = 1.0 - 2.0 * (i + 0.5) / D; r = math.sqrt(max(0.0, 1.0 - zz * zz))
         dirs.append((math.cos(ga * i) * r, math.sin(ga * i) * r, zz))
-    dmin = [1e9] * len(polys)
+    dmin = [1e9] * len(polys); ig = 1.0 / g
     for o0 in pts:
         for d in dirs:
             o = o0; acc = 0.0
@@ -441,18 +492,20 @@ def interior_importance(buckets, seeds, stats):
                 if idx is None: break
                 if glass[idx]:
                     acc += dist + 2e-3; o = (loc[0] + d[0] * 2e-3, loc[1] + d[1] * 2e-3, loc[2] + d[2] * 2e-3); continue
-                t = acc + dist
-                if acc > 0.0: t *= IMP_GLASS                    # nur durch Glas gesehen = draussen -> stark herunterstufen
+                if (int(round(loc[0] * ig)), int(round(loc[1] * ig))) not in foot: t = 1e6
+                else:
+                    t = acc + dist
+                    if acc > 0.0: t *= IMP_GLASS                # im Raum, aber hinter einer Glaswand
                 if t < dmin[idx]: dmin[idx] = t
                 break
 
-    # 3. Gewicht pro Flaeche als Attribut an die Lightmap-Objekte (ueberlebt Join + Verschweissen)
-    weighted = {}; a_tot = a_seen = a_w = 0.0
+    # 4. Gewicht pro Flaeche als Attribut an die Lightmap-Objekte (ueberlebt Join + Verschweissen)
+    weighted = {}; a_tot = a_seen = a_out = a_w = 0.0
     for (b, o), (st, n) in zip(order, spans):
         if b != 'lm' or n == 0: continue
         me = o.data
-        d = np.array(dmin[st:st + n], dtype=np.float64); hit = d < 1e8
-        sc_ = np.where(hit, np.clip(IMP_D_REF / np.maximum(d, 1e-3), IMP_S_FAR, 1.0), IMP_S_MIN)
+        d = np.array(dmin[st:st + n], dtype=np.float64); hit = d < 1e5; out = (d >= 1e5) & (d < 1e8)
+        sc_ = np.where(hit, np.clip(IMP_D_REF / np.maximum(d, 1e-3), IMP_S_FAR, 1.0), np.where(out, IMP_S_OUT, IMP_S_MIN))
         area = np.empty(n, dtype=np.float64); me.polygons.foreach_get('area', area)
         sv = o.matrix_world.to_scale(); area *= abs(sv.x * sv.y * sv.z) ** (2.0 / 3.0)
         if hit.any() and area.sum() < 2.0: sc_ = np.maximum(sc_, IMP_S_FAR)      # kleines, teils gesehenes Objekt: nichts fast weglassen
@@ -466,11 +519,127 @@ def interior_importance(buckets, seeds, stats):
         at = me.attributes.get('dh_imp') or me.attributes.new('dh_imp', 'FLOAT', 'FACE')
         at.data.foreach_set('value', sc_.astype(np.float32))
         w = float((area * sc_ * sc_).sum()); weighted[o.name] = w
-        a_tot += float(area.sum()); a_seen += float(area[hit].sum()); a_w += w
-    stats['focus'] = {'cells': len(visited), 'viewpoints': len(pts), 'rays': len(pts) * D, 'seeds': len(seeds),
-                      'area_m2': round(a_tot, 1), 'seen_m2': round(a_seen, 1), 'weighted_m2': round(a_w, 1),
-                      's': round(time.time() - t0, 1)}
+        a_tot += float(area.sum()); a_seen += float(area[hit].sum()); a_out += float(area[out].sum()); a_w += w
+    stats['focus'] = {'cells': len(cells), 'rooms_found': len(rooms), 'rooms_used': len(keep),
+                      'room_m2': [round(len(rooms[i]) * g * g, 1) for i in keep], 'markers': len(markers),
+                      'viewpoints': len(pts), 'rays': len(pts) * D,
+                      'area_m2': round(a_tot, 1), 'seen_m2': round(a_seen, 1), 'outside_seen_m2': round(a_out, 1),
+                      'weighted_m2': round(a_w, 1), 's': round(time.time() - t0, 1)}
     return weighted
+
+
+def room_probes(markers):
+    """Feste Reflection-Probes. Mit Markern: genau dort (mehrere Marker im selben Raum teilen ihn
+    sich). Sonst eine pro Raum, an der Stelle mit dem groessten Abstand zu den Waenden."""
+    from collections import deque
+    cells = FOCUS_CTX.get('cells') or {}; rooms = FOCUS_CTX.get('rooms') or []
+    if not cells or not rooms: return []
+    ray = FOCUS_CTX['bvh'].ray_cast; g = FOCUS_CTX['g']
+    N4 = ((1, 0), (-1, 0), (0, 1), (0, -1))
+    out = []
+
+    def add(c, pts):
+        xs = [q[0] for q in pts] or [c[0]]; ys = [q[1] for q in pts] or [c[1]]
+        dn = ray(c, (0.0, 0.0, -1.0), 20.0); up = ray(c, (0.0, 0.0, 1.0), 30.0)
+        z0 = c[2] - (dn[3] if dn[2] is not None else 1.5); z1 = c[2] + (up[3] if up[2] is not None else 2.5)
+        pad = g * 0.75
+        out.append({'pos': [round(float(v), 3) for v in c], 'cells': len(pts),
+                    'min': [round(min(xs) - pad, 3), round(min(ys) - pad, 3), round(z0, 3)],
+                    'max': [round(max(xs) + pad, 3), round(max(ys) + pad, 3), round(z1, 3)]})
+
+    for members in rooms:
+        mset = set(members); pts = [cells[k] for k in members]
+        mine = [m for m in markers if min(members, key=lambda k: (cells[k][0] - m[0]) ** 2 + (cells[k][1] - m[1]) ** 2 + (cells[k][2] - m[2]) ** 2)
+                and (int(round(m[0] / g)), int(round(m[1] / g)), int(round(m[2] / 2.0))) in mset]
+        if markers and not mine:                             # Marker steht knapp neben dem Raster -> naechstgelegenen nehmen
+            mine = [m for m in markers if min(((cells[k][0] - m[0]) ** 2 + (cells[k][1] - m[1]) ** 2) for k in members) < (2 * g) ** 2]
+        if mine:
+            groups = [[] for _ in mine]
+            for pt in pts:
+                i = min(range(len(mine)), key=lambda j: (pt[0] - mine[j][0]) ** 2 + (pt[1] - mine[j][1]) ** 2)
+                groups[i].append(pt)
+            for m, grp in zip(mine, groups): add(tuple(float(v) for v in m), grp)
+            continue
+        if markers: continue
+        clear = {}; front = deque()                        # Abstand zur naechsten Wand (in Zellen)
+        for k in members:
+            if any((k[0] + dx, k[1] + dy, k[2]) not in mset for dx, dy in N4): clear[k] = 1; front.append(k)
+        while front:
+            k = front.popleft()
+            for dx, dy in N4:
+                nk = (k[0] + dx, k[1] + dy, k[2])
+                if nk in mset and nk not in clear: clear[nk] = clear[k] + 1; front.append(nk)
+        add(cells[max(members, key=lambda q: clear.get(q, 0))], pts)
+    return out
+
+
+def find_mirrors(buckets, max_mirrors=3):
+    """Spiegel finden: Material heisst 'Spiegel'/'Mirror' UND die Flaeche ist eben und mindestens
+    30 x 30 cm. Flaechen in derselben Ebene (mehrere Spiegel nebeneinander) teilen sich EINE
+    Planar-Spiegelung. Ein Spiegel-Material auf einer Figur faellt durch (nicht eben / zu klein)."""
+    from mathutils import Vector
+    faces = []
+    for b in buckets:
+        for o in buckets[b]:
+            me = o.data
+            idx = {i for i, m in enumerate(me.materials) if m is not None and ('spiegel' in m.name.lower() or 'mirror' in m.name.lower())}
+            if not idx: continue
+            M = o.matrix_world; N = M.to_3x3().inverted().transposed()
+            for pl in me.polygons:
+                if pl.material_index in idx and pl.area > 1e-8:
+                    faces.append(([M @ me.vertices[v].co for v in pl.vertices], (N @ pl.normal).normalized(), pl.area))
+            if len(faces) > 60000: return []                 # Spiegel-Material auf etwas Hochaufgeloestem
+    if not faces: return []
+    clusters = []                                            # Ebenen: [n, d, faces]
+    for vs, n, a in faces:
+        d = n.dot(vs[0]); hit = None
+        for c in clusters:
+            dp = c[0].dot(n)
+            if abs(dp) > 0.9995 and abs(c[1] - (d if dp > 0 else -d)) < 0.01: hit = c; break
+        if hit is None:
+            if len(clusters) > 400: return []                # sehr viele Ebenen = gekruemmt, kein Spiegel
+            hit = [n.copy(), d, []]; clusters.append(hit)
+        hit[2].append((vs, a))
+    cells = list((FOCUS_CTX.get('cells') or {}).values())
+    cand = []
+    for n, d, fl in clusters:
+        u = n.orthogonal().normalized(); v = n.cross(u).normalized()
+        if abs(n.z) < 0.9:                                   # an der Wand: u waagerecht, v nach oben
+            u = Vector((0.0, 0.0, 1.0)).cross(n).normalized(); v = n.cross(u).normalized()
+        pts = [(q.dot(u), q.dot(v)) for vs, _a in fl for q in vs]
+        x0 = min(q[0] for q in pts); x1 = max(q[0] for q in pts); y0 = min(q[1] for q in pts); y1 = max(q[1] for q in pts)
+        w = x1 - x0; h = y1 - y0; area = sum(a for _vs, a in fl)
+        if area < 0.09 or min(w, h) < 0.3: continue          # kleiner als 30 x 30 cm
+        org = u * ((x0 + x1) / 2) + v * ((y0 + y1) / 2) + n * d
+        cand.append({'n': n, 'u': u, 'v': v, 'org': org, 'w': w, 'h': h, 'area': area, 'faces': fl})
+    cand.sort(key=lambda c: -c['area'])
+    picked = []
+    for c in cand:
+        # Vorder-/Rueckseite derselben Spiegelplatte (parallel, wenige cm Abstand) nur einmal nehmen
+        dup = next((q for q in picked if abs(q['n'].dot(c['n'])) > 0.999 and abs((c['org'] - q['org']).dot(q['n'])) < 0.06
+                    and abs((c['org'] - q['org']).dot(q['u'])) < (q['w'] + c['w']) / 2 and abs((c['org'] - q['org']).dot(q['v'])) < (q['h'] + c['h']) / 2), None)
+        if dup is not None: dup.setdefault('alt', []).append(c); continue
+        if len(picked) < max_mirrors: picked.append(c)
+    out = []
+    for c in picked:
+        # Welche Seite zeigt in den Raum? Dort, wo die begehbaren Zellen liegen (sonst Flaechennormale)
+        best = c
+        front = sum(1 if (Vector(q) - c['org']).dot(c['n']) > 0 else -1 for q in cells) if cells else 1
+        sign = 1.0 if front >= 0 else -1.0
+        for alt in c.get('alt', []):                         # die raumseitige der beiden Platten-Seiten nehmen
+            if (alt['org'] - best['org']).dot(c['n']) * sign > 0: best = alt
+        n = c['n'] * sign; u = best['u']; v = n.cross(u).normalized(); org = best['org']
+        tris = []
+        for vs, _a in best['faces']:
+            q = [((p_ - org).dot(u), (p_ - org).dot(v)) for p_ in vs]
+            for i in range(1, len(q) - 1):
+                for x, y in (q[0], q[i], q[i + 1]): tris.extend((round(x, 4), round(y, 4)))
+        if len(tris) > 6 * 4000:                             # zu fein unterteilt -> Rechteck
+            hw, hh = best['w'] / 2, best['h'] / 2
+            tris = [-hw, -hh, hw, -hh, hw, hh, -hw, -hh, hw, hh, -hw, hh]
+        out.append({'origin': [round(x, 4) for x in org], 'u': [round(x, 5) for x in u], 'v': [round(x, 5) for x in v],
+                    'n': [round(x, 5) for x in n], 'size': [round(best['w'], 3), round(best['h'], 3)], 'tris': tris})
+    return out
 
 
 def apply_importance(ob, res, margin_px):
@@ -1022,16 +1191,28 @@ def main():
 
     # --- 4. Atlas-Gruppen (nach Flaeche balanciert) + Join
     n_atlas = max(1, int(cfg['n_atlas']))
-    weighted = None
-    if cfg.get('interior_focus', True):
+    weighted = None; probes = []; mirrors = []
+    mode = str(cfg.get('scene_mode') or 'INTERIOR').upper()
+    if not cfg.get('interior_focus', True): mode = 'BOTH' if mode == 'INTERIOR' else mode
+    markers = [list(o.matrix_world.translation) for o in sc.objects if o.get('dh_room')]
+    if mode == 'INTERIOR':
         emit('focus', 'Finding rooms and visible surfaces ...', 15)
-        seeds = [list(o.matrix_world.translation) for o in sc.objects if o.type == 'CAMERA']
-        seeds += [list(x) for x in (cfg.get('seeds') or []) if len(x) == 3]
+        # Raeume: von Hand gesetzte Marker haben Vorrang, sonst Kameras + Startansicht
+        seeds = markers or ([list(o.matrix_world.translation) for o in sc.objects if o.type == 'CAMERA']
+                            + [list(x) for x in (cfg.get('seeds') or []) if len(x) == 3])
         try:
             if seeds: stats['subdivided'] = subdivide_large_faces(buckets['lm'])
-            weighted = interior_importance(buckets, seeds, stats)
+            weighted = interior_importance(buckets, seeds, markers, stats)
+            if weighted is not None:
+                probes = room_probes(markers)
+                stats['focus']['probes'] = len(probes)
         except Exception as e: emit('warn', 'room detection failed (%s) - using uniform resolution' % e)
-        if weighted is None: stats['focus'] = stats.get('focus') or {'off': 'no cameras / start view found'}
+        if weighted is None: stats['focus'] = stats.get('focus') or {'off': 'no room markers / cameras / start view found'}
+    try:
+        mirrors = find_mirrors(buckets, int(cfg.get('max_mirrors', 3)))
+        stats['mirrors'] = [m['size'] for m in mirrors]
+    except Exception as e: emit('warn', 'mirror detection failed: %s' % e)
+    FOCUS_CTX.clear()
     groups = [[] for _ in range(n_atlas)]; garea = [0.0] * n_atlas; gw = [0.0] * n_atlas
     # nach GEWICHTETER Flaeche balancieren: jeder Atlas packt fuer sich auf volle Groesse, die Dichte
     # stimmt zwischen den Atlanten nur, wenn alle gleich viel wichtige Flaeche tragen
@@ -1184,7 +1365,7 @@ def main():
     if pano is not None:
         world = {'tex': glb.texture(save_jpeg(lm_encode(pano, np.random.default_rng(3)), os.path.join(work, 'world.jpg'), 92, 'Non-Color'), 0),
                  'enc': 'log', 'c': LM_C, 'k': LM_K}
-    extras = {'dreihoch': {'baked': True, 'world': world, 'worker': WORKER_VERSION, 'view_transform': vs.view_transform,
+    extras = {'dreihoch': {'baked': True, 'world': world, 'mode': mode, 'probes': probes, 'mirrors': mirrors, 'worker': WORKER_VERSION, 'view_transform': vs.view_transform,
                            'look': vs.look, 'exposure': float(vs.exposure), 'lm_res': res, 'samples': int(cfg['samples'])}}
     data = glb.finish(extras)
     out = cfg['out']

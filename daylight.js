@@ -68,15 +68,18 @@ function bakedDefaults() {
   p.tone.exposure = Math.max(0.1, Math.min(2, Math.pow(2, (baked && baked.exposure) || 0)));
   return d;
 }
-function captureProbe(pos) {
-  if (!pmrem || !baked) return;
+// Eine Reflection-Probe an 'pos' aufnehmen (2 Durchgaenge) und als PMREM-Target zurueckgeben.
+function captureProbeRT(pos) {
   if (!probeCube) {
     probeCube = new THREE.WebGLCubeRenderTarget(256, { type: THREE.HalfFloatType });
     probeCam = new THREE.CubeCamera(0.05, Math.max(500, bounds.radius * 40), probeCube);
   }
+  // Planar-Spiegel waehrenddessen aus: sie wuerden pro Wuerfelseite die Szene noch einmal rendern
+  const mirrors = (viewer.getBakedMirrors && viewer.getBakedMirrors()) || [];
+  const mirWas = mirrors.map((m) => m.visible); mirrors.forEach((m) => { m.visible = false; });
   // Der three.js-Himmel ist als Lichtquelle viel zu grell -> fuer die Probe neutral ersetzen
   // (mit Blender-Welt-Panorama als Hintergrund ist das nicht noetig).
-  const skyWas = sky ? sky.visible : false, bgWas = scene.background, old = probeRT;
+  const skyWas = sky ? sky.visible : false, bgWas = scene.background, envWas = scene.environment;
   if (sky && sky.visible) { sky.visible = false; scene.background = new THREE.Color(0.8, 0.9, 1.0); }
   probeCam.position.copy(pos);
   // Durchgang 1 OHNE Umgebung: nur gebackenes Licht + Emission + Welt. Wuerde man mit der alten
@@ -87,11 +90,48 @@ function captureProbe(pos) {
   // Durchgang 2: Spiegelungen sehen die Spiegelung aus Durchgang 1
   scene.environment = first.texture;
   probeCam.update(renderer, scene);
-  probeRT = pmrem.fromCubemap(probeCube.texture);
-  scene.environment = probeRT.texture;
-  first.dispose(); if (old) old.dispose();
+  const rt = pmrem.fromCubemap(probeCube.texture);
+  first.dispose(); scene.environment = envWas;
   if (sky) sky.visible = skyWas; scene.background = bgWas;
+  mirrors.forEach((m, i) => { m.visible = mirWas[i]; });
+  return rt;
+}
+// Modus "Exterior"/"Both": eine Probe, die der Kamera folgt
+function captureProbe(pos) {
+  if (!pmrem || !baked) return;
+  const old = probeRT; probeRT = captureProbeRT(pos); scene.environment = probeRT.texture;
+  if (old) old.dispose();
   probePos.copy(pos); probeAt = performance.now();
+}
+// Modus "Interior": eine FESTE Probe pro Raum (in der Raummitte, vom Blender-Plugin bestimmt oder
+// per Marker gesetzt). Sie wird einmal aufgenommen und erst abgeloest, wenn man den Raum verlaesst
+// und einen anderen betritt -> kein Springen, kein Umschalten auf den Aussenhimmel.
+let roomProbes = null, activeRoom = -1;
+function initRoomProbes() {
+  const list = (baked && baked.mode === 'INTERIOR' && Array.isArray(baked.probes)) ? baked.probes : [];
+  if (!list.length || !pmrem) return false;
+  const model = viewer.getModel(); model.updateMatrixWorld(true); const M = model.matrixWorld;
+  roomProbes = list.map((p) => {
+    const box = new THREE.Box3();
+    for (const x of [p.min[0], p.max[0]]) for (const y of [p.min[1], p.max[1]]) for (const z of [p.min[2], p.max[2]]) box.expandByPoint(new THREE.Vector3(x, y, z).applyMatrix4(M));
+    box.expandByScalar(0.35);
+    return { pos: new THREE.Vector3(p.pos[0], p.pos[1], p.pos[2]).applyMatrix4(M), box, rt: null };
+  });
+  return true;
+}
+function pickRoom() {
+  const c = camera.position;
+  if (activeRoom >= 0 && roomProbes[activeRoom].box.containsPoint(c)) return activeRoom;     // bleibt, solange man im Raum ist
+  let best = -1, bd = Infinity;
+  roomProbes.forEach((p, i) => { if (p.box.containsPoint(c)) { const d = p.pos.distanceToSquared(c); if (d < bd) { bd = d; best = i; } } });
+  if (best < 0 && activeRoom < 0) roomProbes.forEach((p, i) => { const d = p.pos.distanceToSquared(c); if (d < bd) { bd = d; best = i; } });
+  return best < 0 ? activeRoom : best;                                                       // draussen: letzte Raum-Probe behalten
+}
+function useRoom(i) {
+  if (i < 0 || i === activeRoom) return;
+  const p = roomProbes[i];
+  if (!p.rt) p.rt = captureProbeRT(p.pos);
+  probeRT = p.rt; scene.environment = p.rt.texture; activeRoom = i;
 }
 
 // ---------------------------------------------------------------------------
@@ -536,12 +576,21 @@ function start() {
   if (baked) {
     const world = viewer.getBakedWorld && viewer.getBakedWorld();
     if (world) { sky.visible = false; scene.background = world; }    // draussen = Blender-Welt (HDRI/Himmel)
-    // Reflection-Probe an der Kamera aufnehmen und beim Laufen nachziehen
-    captureProbe(camera.position); applyEnvIntensity();
-    viewer.addFrameCallback(() => {
-      if (performance.now() - probeAt < 500) return;
-      if (camera.position.distanceTo(probePos) > 2.0) captureProbe(camera.position);
-    });
+    if (initRoomProbes()) {
+      // Interior: feste Probe pro Raum
+      useRoom(pickRoom()); applyEnvIntensity();
+      viewer.addFrameCallback(() => {
+        if (performance.now() - probeAt < 250) return;
+        probeAt = performance.now(); useRoom(pickRoom());
+      });
+    } else {
+      // Exterior/Both (oder keine Raeume gefunden): Probe an der Kamera, beim Laufen nachziehen
+      captureProbe(camera.position); applyEnvIntensity();
+      viewer.addFrameCallback(() => {
+        if (performance.now() - probeAt < 500) return;
+        if (camera.position.distanceTo(probePos) > 2.0) captureProbe(camera.position);
+      });
+    }
   }
   window.addEventListener('resize', () => { if (composer) { composer.setPixelRatio(renderer.getPixelRatio()); composer.setSize(window.innerWidth, window.innerHeight); } });
 
