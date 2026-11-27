@@ -56,6 +56,7 @@
   let ws = null, pose = null, meta = null, lastBmp = null, state = 'connecting', sendTimer = null, dirty = false;
   const SPEEDS = [0.7, 1.5, 4.0, 10.0]; let speed = 1.5;
   const keys = Object.create(null);
+  let acc = null, accCtx = null, accN = 0;
 
   function show(kind, h, p, big) {
     state = kind; card.hidden = (kind === 'live');
@@ -99,7 +100,15 @@
       if (typeof ev.data !== 'string') {
         const m = meta; let bmp;
         try { bmp = await createImageBitmap(ev.data); } catch (e) { return; }
-        lastBmp = bmp; draw(bmp);
+        let src = bmp;
+        if (m && m.acc) {            // Endbild kommt in mehreren Durchgaengen -> laufend mitteln
+          if (m.acc === 1 || !acc || acc.width !== bmp.width || acc.height !== bmp.height) {
+            acc = acc || document.createElement('canvas'); acc.width = bmp.width; acc.height = bmp.height;
+            accCtx = acc.getContext('2d'); accCtx.globalAlpha = 1; accCtx.drawImage(bmp, 0, 0); accN = 1;
+          } else { accN++; accCtx.globalAlpha = 1 / accN; accCtx.drawImage(bmp, 0, 0); }
+          src = acc;
+        }
+        lastBmp = src; draw(src);
         if (state === 'connecting') show('live');
         if (m) {
           chip.style.display = 'flex';

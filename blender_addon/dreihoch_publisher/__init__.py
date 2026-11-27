@@ -11,7 +11,7 @@ Der Bake laeuft in einem HINTERGRUND-Blender auf einer Kopie der Datei
 bl_info = {
     "name": "Dreihoch Metaverse Publisher",
     "author": "Dreihoch",
-    "version": (0, 5, 0),
+    "version": (0, 7, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N) > Dreihoch",
     "description": "Bake lighting with Cycles and publish the scene to the Dreihoch Metaverse web viewer",
@@ -22,7 +22,7 @@ import bpy, bmesh, os, json, uuid, time, threading, subprocess, tempfile, shutil
 import urllib.request, urllib.error, urllib.parse, http.client
 from bpy.props import StringProperty, EnumProperty, PointerProperty, BoolProperty
 
-ADDON_VERSION = '0.5'   # bei jeder Aenderung erhoehen -> im Panel sichtbar
+ADDON_VERSION = '0.7'   # bei jeder Aenderung erhoehen -> im Panel sichtbar
 
 SUPABASE_URL = 'https://static.63.89.13.49.clients.your-server.de'   # self-hosted (Hetzner / dreihoch-ops)
 SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoiYW5vbiIsImlzcyI6InN1cGFiYXNlIiwiaWF0IjoxNzkyNDA2NDM4LCJleHAiOjE5NTAwODY0Mzh9.Muyz13I6F-ZRs3Waez3lGAEqtBjM41QZhumgr5A-CSY'
@@ -181,6 +181,40 @@ def _on_device_change(self, context):
     if self.device == 'CLOUD': refresh_cloud_info()
 
 
+def cloud_post_bytes(base, token, path, data, timeout=140):
+    req = urllib.request.Request(base + path, data=data, method='POST',
+                                 headers={'X-DH-Token': token, 'Content-Type': 'application/octet-stream'})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode('utf-8')), None
+    except urllib.error.HTTPError as e:
+        try: return None, '%s %s' % (e.code, e.read().decode('utf-8', 'replace')[:200])
+        except Exception: return None, str(e)
+    except Exception as e:
+        return None, str(e)
+
+
+def cloud_upload_scene(base, token, pid, version, filepath, on_progress, should_cancel):
+    """.blend stueckweise in den Cloud-Speicher laden (jedes Stueck darf hoechstens 150 s dauern)."""
+    size = os.path.getsize(filepath); url = '/scene/%s/%d' % (pid, version)
+    _, err = cloud_request(base, token, url + '/begin', 'POST', {}, timeout=120)
+    if err: return err
+    CH = 6 * 1024 * 1024; off = 0
+    with open(filepath, 'rb') as f:
+        while off < size:
+            if should_cancel(): return 'cancelled'
+            data = f.read(CH); err = None
+            for attempt in range(4):
+                _, err = cloud_post_bytes(base, token, '%s/chunk?offset=%d' % (url, off), data)
+                if not err: break
+                if err.startswith('409'): return 'Upload was interrupted in the cloud - please start again (%s)' % err
+                time.sleep(2 + attempt * 3)
+            if err: return err
+            off += len(data); on_progress(off, size)
+    _, err = cloud_request(base, token, '%s/finish?size=%d' % (url, size), 'POST', {}, timeout=140)
+    return err
+
+
 # --------------------------------------------------------------------------- Kamera
 
 def capture_camera(context):
@@ -236,6 +270,11 @@ class DH_Props(bpy.types.PropertyGroup):
     ])
     poly_budget: EnumProperty(name='Polygons', default='500000', items=[
         ('250000', '250k', ''), ('500000', '500k', ''), ('1000000', '1M', ''), ('2000000', '2M', ''), ('0', 'Unlimited', ''),
+    ])
+    render_mode: EnumProperty(name='Mode', default='BAKED', items=[
+        ('BAKED', 'Baked', 'Bake the lighting into textures with Cycles. Opens instantly for visitors and runs on any device'),
+        ('STREAM', 'Live stream', 'Nothing is baked: the original scene is uploaded and Blender renders it live on a cloud GPU for each '
+                                  'visitor. Looks exactly like your render, but costs GPU time while someone is watching'),
     ])
     scene_mode: EnumProperty(name='Scene', default='INTERIOR', items=[
         ('INTERIOR', 'Interior', 'Rooms are found (room markers, or cameras and the current view). Texture resolution goes to what '
@@ -395,6 +434,47 @@ def _run_cloud_job(binary, blend, cfg, row, base, token, jid):
         except Exception: pass
 
 
+def _run_stream_job(binary, blend, row, base, token):
+    """Hintergrund-Thread fuer den Modus "Live stream": Texturen einpacken, Szene in die Cloud laden, Projekt eintragen."""
+    try:
+        JOB['msg'] = 'Packing textures ...'; JOB['pct'] = 1.0
+        packed = os.path.join(JOB['work'], 'scene_packed.blend')
+        expr = ("import bpy\n"
+                "for op in (bpy.ops.file.pack_all, bpy.ops.file.pack_libraries):\n"
+                "    try: op()\n"
+                "    except Exception as e: print('pack:', e)\n"
+                "bpy.ops.wm.save_as_mainfile(filepath=%r, compress=True, copy=True)\n" % packed)
+        flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+        proc = subprocess.Popen([binary, '-b', '--factory-startup', blend, '--python-expr', expr],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=flags)
+        JOB['proc'] = proc
+        out = proc.communicate()[0].decode('utf-8', 'replace'); JOB['proc'] = None
+        if JOB['cancel']: JOB['state'] = 'cancelled'; JOB['msg'] = 'Cancelled'; return
+        if not os.path.exists(packed):
+            JOB['state'] = 'error'; JOB['error'] = 'Packing failed: ' + (out.strip().splitlines() or ['?'])[-1]; return
+        try: os.remove(blend)
+        except Exception: pass
+        mb = os.path.getsize(packed) / 1048576.0; JOB['mb'] = mb
+        JOB['state'] = 'upload'
+
+        def prog(sent, total):
+            JOB['pct'] = 4.0 + 92.0 * sent / max(1, total)
+            JOB['msg'] = 'Uploading scene  %d / %d MB' % (sent // 1048576, total // 1048576)
+        err = cloud_upload_scene(base, token, row['id'], int(row['version']), packed, prog, lambda: JOB['cancel'])
+        if err == 'cancelled' or JOB['cancel']: JOB['state'] = 'cancelled'; JOB['msg'] = 'Cancelled'; return
+        if err: JOB['state'] = 'error'; JOB['error'] = 'Scene upload failed: ' + err; return
+        JOB['pct'] = 98.0; JOB['msg'] = 'Writing project data ...'
+        err = upsert_project(row)
+        if err: JOB['state'] = 'error'; JOB['error'] = 'Scene uploaded, but writing the project failed: ' + err; return
+        JOB['url'] = WEB_BASE + 'stream.html?p=' + row['id']
+        JOB['pct'] = 100.0; JOB['msg'] = 'Published as live stream (%.0f MB)' % mb; JOB['state'] = 'done'
+    except Exception as e:
+        JOB['state'] = 'error'; JOB['error'] = str(e)
+    finally:
+        try: shutil.rmtree(JOB['work'], ignore_errors=True)
+        except Exception: pass
+
+
 class DH_OT_refresh(bpy.types.Operator):
     bl_idname = 'dreihoch.refresh'; bl_label = 'Refresh project list'
     bl_description = 'Load the project list from the Dreihoch server'
@@ -422,7 +502,8 @@ class DH_OT_publish(bpy.types.Operator):
         if JOB['state'] in ('bake', 'upload'):
             self.report({'WARNING'}, 'A bake is already running'); return {'CANCELLED'}
         s = context.scene.dreihoch
-        cloud = (s.device == 'CLOUD'); base, token = cloud_settings()
+        stream = (s.render_mode == 'STREAM')
+        cloud = (s.device == 'CLOUD') or stream; base, token = cloud_settings()
         if cloud and not (base and token):
             self.report({'ERROR'}, 'Cloud bake is not set up yet (Preferences > Add-ons > Dreihoch)'); return {'CANCELLED'}
         settings = {}
@@ -462,13 +543,18 @@ class DH_OT_publish(bpy.types.Operator):
         worker = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'bake_worker.py')
         cmd = [bpy.app.binary_path, '-b', blend, '--python', worker, '--', cfg_path]
         path = 'projects/%s/model.glb.gz' % pid
-        row = {'id': pid, 'name': name, 'type': 'rhino', 'file_path': path,
+        if stream:
+            path = 'modal:stream/%s_v%d.blend' % (pid, version)
+        row = {'id': pid, 'name': name, 'type': 'stream' if stream else 'rhino', 'file_path': path,
                'file_name': os.path.basename(bpy.data.filepath or 'blender.blend'), 'has_2d_scan': False,
                'version': version, 'settings': settings}
         JOB.update({'state': 'bake', 'pct': 0.0, 'msg': 'Starting background Blender ...', 'url': '', 'error': '', 'mb': 0.0,
                     'pid': pid, 'name': name, 'stats': None, 'cancel': False, 'work': work, 't0': time.time(),
-                    'where': 'cloud' if cloud else 'local'})
-        if cloud:
+                    'where': 'stream' if stream else ('cloud' if cloud else 'local')})
+        if stream:
+            JOB['msg'] = 'Preparing the scene ...'
+            threading.Thread(target=_run_stream_job, daemon=True, args=(bpy.app.binary_path, blend, row, base, token)).start()
+        elif cloud:
             ccfg = dict(QUALITY[s.quality]); ccfg['poly_budget'] = int(s.poly_budget); ccfg.update(focus)
             threading.Thread(target=_run_cloud_job, daemon=True,
                              args=(bpy.app.binary_path, blend, ccfg, row, base, token, str(uuid.uuid4()))).start()
@@ -597,24 +683,33 @@ class DH_PT_panel(bpy.types.Panel):
 
         box = lay.box(); col = box.column(align=True); col.enabled = not running
         col.use_property_split = True; col.use_property_decorate = False
-        col.prop(s, 'quality'); col.prop(s, 'device'); col.prop(s, 'poly_budget'); col.prop(s, 'scene_mode')
-        if s.scene_mode == 'INTERIOR':
+        col.prop(s, 'render_mode')
+        stream = (s.render_mode == 'STREAM')
+        if stream:
+            sub = box.column(align=True); sub.scale_y = 0.75; sub.active = False
+            sub.label(text='Uploads the original scene', icon='EXPORT')
+            sub.label(text='Blender renders it live in the cloud', icon='RENDER_ANIMATION')
+            sub.label(text='Costs GPU time while someone watches', icon='TIME')
+        else:
+            col.prop(s, 'quality'); col.prop(s, 'device'); col.prop(s, 'poly_budget'); col.prop(s, 'scene_mode')
+        if (not stream) and s.scene_mode == 'INTERIOR':
             n_rooms = sum(1 for o in context.scene.objects if o.get('dh_room'))
             rr = box.row(align=True)
             rr.label(text=('Rooms: %d marker%s' % (n_rooms, '' if n_rooms == 1 else 's')) if n_rooms else 'Rooms: automatic', icon='HOME')
             rr.operator('dreihoch.add_room', text='Add', icon='ADD')
-        sub = box.column(align=True); sub.scale_y = 0.75; sub.active = False
-        sub.label(text='Exports everything that renders', icon='RESTRICT_RENDER_OFF')
-        sub.label(text='Start view = this viewport', icon='VIEW_CAMERA')
-        if s.device == 'CLOUD' and not all(cloud_settings()):
+        if not stream:
+            sub = box.column(align=True); sub.scale_y = 0.75; sub.active = False
+            sub.label(text='Exports everything that renders', icon='RESTRICT_RENDER_OFF')
+            sub.label(text='Start view = this viewport', icon='VIEW_CAMERA')
+        if (s.device == 'CLOUD' or stream) and not all(cloud_settings()):
             w = box.column(align=True); w.alert = True
             w.label(text='Cloud bake is not set up yet', icon='ERROR')
             w.label(text='Preferences > Add-ons > Dreihoch')
-        elif s.device == 'CLOUD':
+        elif s.device == 'CLOUD' or stream:
             # Hinweis: Modal liefert per API nur den Verbrauch, kein Restguthaben -> Link ins Dashboard
             cb = lay.box(); d = CLOUD_INFO['data'] or {}
             hr = cb.row(align=True)
-            hr.label(text='Baked on Modal' + ('  -  ' + d['gpu'] if d.get('gpu') else ''), icon='WORLD')
+            hr.label(text=('Streamed from Modal' if stream else 'Baked on Modal') + ('  -  ' + d['gpu'] if d.get('gpu') else ''), icon='WORLD')
             hr.operator('dreihoch.cloud_refresh', text='', icon='FILE_REFRESH')
             c2 = cb.column(align=True); c2.scale_y = 0.85
             if CLOUD_INFO['busy'] and not d:
@@ -637,7 +732,7 @@ class DH_PT_panel(bpy.types.Panel):
             lay.operator('dreihoch.cancel', icon='CANCEL')
         else:
             r = lay.row(); r.scale_y = 1.6
-            r.operator('dreihoch.publish', icon='RENDER_STILL')
+            r.operator('dreihoch.publish', text='Publish live stream' if stream else 'Bake & Publish', icon='RENDER_ANIMATION' if stream else 'RENDER_STILL')
             if JOB['state'] == 'error':
                 b = lay.box(); b.alert = True
                 b.label(text='Failed', icon='ERROR')
@@ -648,7 +743,7 @@ class DH_PT_panel(bpy.types.Panel):
                 st = JOB['stats'] or {}
                 b = lay.box()
                 b.label(text=JOB['msg'], icon='CHECKMARK')
-                b.label(text='%s tris  -  %s draw calls  -  %d s' % ('{:,}'.format(st.get('tris', 0)), st.get('draw_calls', '?'), int(st.get('total_s', 0))))
+                if st: b.label(text='%s tris  -  %s draw calls  -  %d s' % ('{:,}'.format(st.get('tris', 0)), st.get('draw_calls', '?'), int(st.get('total_s', 0))))
                 if st.get('cloud_gpu'):
                     b.label(text='Cloud: %s (%s)  -  %d s billed' % (st.get('cloud_gpu'), (st.get('gpu') or 'GPU').split(':')[0], int(st.get('cloud_s', 0))))
         url = JOB['url'] or s.last_url

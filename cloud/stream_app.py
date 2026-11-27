@@ -13,8 +13,9 @@ Kostenbremse:
   - eine Sitzung dauert hoechstens SESSION_MAX Sekunden
   - hoechstens MAX_VIEWERS Sitzungen gleichzeitig
 
-Die .blend liegt in einem PRIVATEN Storage-Bereich ("scenes"); gelesen wird sie mit dem
-Service-Schluessel aus dem Modal-Secret "dreihoch-stream" (SUPABASE_SERVICE_KEY).
+Die .blend liegt im Modal-Volume "dreihoch-bake-cache" unter /stream/<projekt>_v<version>.blend
+(hochgeladen vom Blender-Addon ueber die Token-geschuetzte API oder per "modal volume put").
+Sie verlaesst das Modal-Konto nie, es wird kein Server-Schluessel gebraucht.
 """
 import os
 from pathlib import Path
@@ -37,7 +38,6 @@ MAX_VIEWERS = 2        # gleichzeitig laufende GPUs
 HERE = Path(__file__).resolve().parent
 app = modal.App('dreihoch-stream')
 cache = modal.Volume.from_name('dreihoch-bake-cache', create_if_missing=True)
-secret = modal.Secret.from_name('dreihoch-stream')
 
 image = (
     modal.Image.debian_slim(python_version='3.11')
@@ -53,7 +53,7 @@ image = (
 
 
 @app.function(image=image, gpu=GPU, cpu=4.0, memory=24576, timeout=SESSION_MAX + 300, scaledown_window=5,
-              max_containers=MAX_VIEWERS, volumes={'/cache': cache}, secrets=[secret])
+              max_containers=MAX_VIEWERS, volumes={'/cache': cache})
 @modal.asgi_app()
 def stream():
     import asyncio, json, shutil, time, urllib.request
@@ -68,27 +68,13 @@ def stream():
             rows = json.loads(r.read().decode('utf-8'))
         return rows[0] if rows else None
 
-    def fetch_scene(row, progress):
-        """.blend aus dem privaten Bereich holen; pro Projektversion einmal, danach aus dem Cache."""
-        os.makedirs('/cache/stream', exist_ok=True)
-        dst = '/cache/stream/%s_v%s.blend' % (row['id'], row.get('version') or 1)
-        if os.path.exists(dst): return dst, False
-        key = os.environ['SUPABASE_SERVICE_KEY']
-        h = {'apikey': key, 'Authorization': 'Bearer ' + key}
-        src = SUPABASE_URL + '/storage/v1/object/' + row['file_path']
-        tmp = dst + '.part'
-        with urllib.request.urlopen(urllib.request.Request(src, headers=h), timeout=1800) as r, open(tmp, 'wb') as f:
-            total = int(r.headers.get('content-length') or 0); done = 0
-            while True:
-                chunk = r.read(4 * 1024 * 1024)
-                if not chunk: break
-                f.write(chunk); done += len(chunk); progress(done, total)
-        os.replace(tmp, dst)
-        for old in os.listdir('/cache/stream'):                    # aeltere Versionen dieses Projekts wegraeumen
-            if old.startswith(row['id'] + '_v') and old != os.path.basename(dst):
-                try: os.remove(os.path.join('/cache/stream', old))
-                except Exception: pass
-        return dst, True
+    def find_scene(row):
+        """.blend des Projekts im Volume suchen (das Volume vorher neu einlesen: ein anderer
+        Container kann gerade eine neue Version hochgeladen haben)."""
+        try: cache.reload()
+        except Exception as e: print('[stream] volume reload:', e)
+        path = '/cache/stream/%s_v%s.blend' % (row['id'], row.get('version') or 1)
+        return path if os.path.exists(path) else None
 
     @web.websocket('/ws')
     async def ws(sock: WebSocket, p: str = ''):
@@ -103,18 +89,14 @@ def stream():
         try:
             await say('Cloud GPU is up (%s) ...' % GPU)
             row = await loop.run_in_executor(None, get_project, p) if p else None
-            if not row or row.get('type') != 'stream' or not str(row.get('file_path') or '').startswith('scenes/'):
+            if not row or row.get('type') != 'stream':
                 await sock.send_text(json.dumps({'t': 'bye', 'reason': 'error', 'msg': 'This project cannot be streamed.'}))
                 return
-            last = [0.0]
-
-            def progress(done, total):
-                if time.time() - last[0] > 0.7:
-                    last[0] = time.time()
-                    asyncio.run_coroutine_threadsafe(say('Fetching scene  %d / %d MB' % (done // 1048576, total // 1048576)), loop)
-            await say('Fetching scene ...')
-            blend, fresh = await loop.run_in_executor(None, fetch_scene, row, progress)
-            if fresh: await loop.run_in_executor(None, cache.commit)
+            await say('Loading scene ...')
+            blend = await loop.run_in_executor(None, find_scene, row)
+            if not blend:
+                await sock.send_text(json.dumps({'t': 'bye', 'reason': 'error', 'msg': 'The scene file of this project is missing in the cloud.'}))
+                return
 
             # Relay <-> Blender ueber einen lokalen Socket
             conn = loop.create_future()

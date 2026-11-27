@@ -137,11 +137,12 @@ def bake(job: dict):
         shutil.rmtree(work, ignore_errors=True)
 
 
-@app.function(image=api_image, secrets=[secret], max_containers=1)
+@app.function(image=api_image, secrets=[secret], max_containers=1, volumes={'/cache': cache})
 @modal.concurrent(max_inputs=20)
 @modal.asgi_app()
 def api():
-    from fastapi import FastAPI, Header, HTTPException
+    import re
+    from fastapi import FastAPI, Header, HTTPException, Request
 
     web = FastAPI(title='Dreihoch Bake')
 
@@ -168,6 +169,48 @@ def api():
         except Exception as e:
             out.update(ok=False, error=str(e)[:200])
         return out
+
+    # ---- Streaming: die Original-.blend eines Projekts stueckweise ins Volume laden.
+    # (Stuecke, weil eine einzelne Web-Anfrage bei Modal hoechstens 150 s dauern darf.)
+    UUID = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+
+    def scene_path(pid, version):
+        if not UUID.match(pid) or not (0 < int(version) < 100000): raise HTTPException(status_code=400, detail='bad project/version')
+        os.makedirs('/cache/stream', exist_ok=True)
+        return '/cache/stream/%s_v%d.blend' % (pid, int(version))
+
+    @web.post('/scene/{pid}/{version}/begin')
+    def scene_begin(pid: str, version: int, x_dh_token: str = Header(default='')):
+        check(x_dh_token)
+        open(scene_path(pid, version) + '.part', 'wb').close()
+        return {'ok': True}
+
+    @web.post('/scene/{pid}/{version}/chunk')
+    async def scene_chunk(pid: str, version: int, request: Request, offset: int = -1, x_dh_token: str = Header(default='')):
+        check(x_dh_token)
+        part = scene_path(pid, version) + '.part'
+        if not os.path.exists(part): raise HTTPException(status_code=409, detail='upload not started (or interrupted) - begin again')
+        data = await request.body()
+        cur = os.path.getsize(part)
+        if offset >= 0 and cur == offset + len(data): return {'ok': True, 'size': cur}      # Wiederholung eines schon geschriebenen Stuecks
+        if offset >= 0 and cur != offset: raise HTTPException(status_code=409, detail='out of order: have %d, got offset %d' % (cur, offset))
+        with open(part, 'ab') as f: f.write(data)
+        return {'ok': True, 'size': cur + len(data)}
+
+    @web.post('/scene/{pid}/{version}/finish')
+    def scene_finish(pid: str, version: int, size: int = 0, x_dh_token: str = Header(default='')):
+        check(x_dh_token)
+        dst = scene_path(pid, version); part = dst + '.part'
+        if not os.path.exists(part): raise HTTPException(status_code=409, detail='upload not started (or interrupted) - begin again')
+        got = os.path.getsize(part)
+        if size and got != size: raise HTTPException(status_code=409, detail='size mismatch: %d of %d bytes' % (got, size))
+        os.replace(part, dst)
+        for old in os.listdir('/cache/stream'):                 # aeltere Versionen dieses Projekts wegraeumen
+            if old.startswith(pid + '_v') and old != os.path.basename(dst):
+                try: os.remove(os.path.join('/cache/stream', old))
+                except Exception: pass
+        cache.commit()
+        return {'ok': True, 'size': got}
 
     @web.post('/start')
     def start(job: dict, x_dh_token: str = Header(default='')):
