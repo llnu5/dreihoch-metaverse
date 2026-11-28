@@ -47,7 +47,7 @@
   <button id="c-btn" hidden>Reconnect</button>
 </div>
 
-<script src="./config.js?v=3"></script>
+<script src="./config.js?v=4"></script>
 <script src="./gyro.js?v=1"></script>
 <script>
 (() => {
@@ -213,7 +213,7 @@
         if (state === 'connecting') show('live');
         chip.style.display = 'flex'; hdBtn.style.display = 'block';
         chip.classList.toggle('final', fin); chipT.textContent = fin ? 'Final image' : 'Refining';
-        chipN.textContent = m.spp + ' spp · 200 %';
+        chipN.textContent = m.spp + ' spp' + (m.q === 2 ? ' · 200 %' : '');
         return;
       }
       if (typeof ev.data !== 'string' && VP) {

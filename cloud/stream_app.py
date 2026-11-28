@@ -227,9 +227,16 @@ def live():
 #  Render-Modus (Cycles auf der GPU). Die Cycles-Sitzung bleibt bestehen und jede neue Kamera-Lage bricht
 #  das laufende Bild sofort ab - kein kompletter Rendervorgang je Bild wie in live(). ffmpeg filmt den
 #  Bildschirm ab, jedes GEAENDERTE Bild geht als JPEG an den Browser.
-#  Getestet 2026-11-28 (TAOAM, RTX PRO 6000, 1280x720): 12-14 neue Bilder/s in voller Aufloesung.
+#
+#  Tempo (gemessen 2026-11-28, TAOAM, RTX PRO 6000): Cycles nimmt eine neue Kamera-Lage erst an, nachdem das vorige Bild
+#  im Fenster gezeichnet wurde - die Bildrate ist etwa ein Drittel der Neuzeichnungen des Fensters. Mit GPU-Grafik
+#  (VirtualGL) zeichnet das Fenster nur ~35-mal/s neu, egal wie gross (-> ~11 Bilder/s; die Grafik teilt sich die Karte mit
+#  Cycles). Mit Software-Grafik haengt es an der Fenstergroesse: 1280x720 ~14, 960x540 ~19, 640x480 ~24 Bilder/s.
+#  Viewport-Aufloesung (Pixelgroesse), Entrauscher, Takt der Kamera-Lagen und Objektanzahl aendern NICHTS daran.
+#  Deshalb: kleines Fenster mit Software-Grafik fuer die Bewegung; das scharfe Standbild rendert stream_view.py extra.
 # =====================================================================================================
-VIEW_MAX_PIXELS = 1000000      # Groesse des virtuellen Bildschirms (richtet sich nach dem Fenster des Besuchers)
+VIEW_MOVE_PIXELS = 360000      # Groesse des Viewports (Bewegungsbild) - kleiner = mehr Bilder je Sekunde
+VIEW_GPU_GRAPHICS = os.environ.get('DH_VIEW_GL', '') == 'gpu'      # Fenster ueber die GPU zeichnen (VirtualGL)? gemessen langsamer
 VIEW_FPS = 30                  # so oft wird der Bildschirm abgegriffen
 VIEW_JPEG_Q = 5                # ffmpeg -q:v (2 = beste Qualitaet ... 31)
 VIEW_IN_FLIGHT = 6             # hoechstens so viele Bilder unterwegs, die der Browser noch nicht bestaetigt hat
@@ -254,7 +261,7 @@ view_image = (
 )
 
 
-@app.function(image=view_image, gpu=GPU, cpu=6.0, memory=24576, timeout=SESSION_MAX + 300, scaledown_window=5,
+@app.function(image=view_image, gpu=GPU, cpu=8.0, memory=24576, timeout=SESSION_MAX + 300, scaledown_window=5,
               max_containers=MAX_VIEWERS, volumes={'/cache': cache}, region=REGION, routing_region=ROUTING)
 @modal.asgi_app()
 def view():
@@ -294,10 +301,14 @@ def view():
             return False
 
     def screen_size(cw, ch):
-        """Bildschirmgroesse passend zum Fenster des Besuchers, gedeckelt auf VIEW_MAX_PIXELS."""
-        cw = max(240.0, min(4096.0, float(cw))); ch = max(240.0, min(4096.0, float(ch)))
-        k = min(1.0, (VIEW_MAX_PIXELS / (cw * ch)) ** 0.5)
-        return max(320, int(cw * k / 2) * 2), max(320, int(ch * k / 2) * 2)
+        """Viewport (vw, vh) im Format des Besuchers mit etwa VIEW_MOVE_PIXELS Bildpunkten, und das Blender-Fenster (W, H)
+        dazu. Blender-Fenster sind mindestens 640x480: im Hochformat ist das Fenster deshalb breiter als der Viewport-
+        Ausschnitt, abgefilmt wird nur dessen Mitte (der Bildwinkel richtet sich im Hochformat nach der Hoehe)."""
+        cw = max(240.0, min(4096.0, float(cw))); ch = max(240.0, min(4096.0, float(ch))); a = cw / ch
+        vh = (min(cw * ch, float(VIEW_MOVE_PIXELS)) / a) ** 0.5
+        if a >= 1.0: vh = max(480.0, vh)
+        vw = max(240, int(vh * a / 2) * 2); vh = max(240, int(vh / 2) * 2)
+        return max(640, vw), max(480, vh), vw, vh
 
     @web.websocket('/ws')
     async def ws(sock: WebSocket, p: str = ''):
@@ -332,7 +343,8 @@ def view():
                     ch = float(first['h']); cw = float(first.get('w') or ch * float(first.get('a', 16 / 9)))
             except Exception:
                 pass
-            W, H = screen_size(cw, ch)
+            W, H, VW, VH = screen_size(cw, ch)
+            X0 = int((W - VW) / 4) * 2; Y0 = int((H - VH) / 4) * 2          # abgefilmter Ausschnitt (Mitte des Fensters)
 
             # unsichtbarer Bildschirm
             for f in ('/tmp/.X99-lock', '/tmp/.X11-unix/X99'):
@@ -343,8 +355,8 @@ def view():
             for _ in range(60):
                 if os.path.exists('/tmp/.X11-unix/X99'): break
                 await asyncio.sleep(0.1)
-            hw = await loop.run_in_executor(None, gpu_graphics)
-            print('[view] gpu: %s | screen %dx%d | graphics: %s | region: %s' % (name, W, H, 'gpu' if hw else 'software', os.environ.get('MODAL_REGION')))
+            hw = (await loop.run_in_executor(None, gpu_graphics)) if VIEW_GPU_GRAPHICS else False
+            print('[view] gpu: %s | window %dx%d, viewport %dx%d | graphics: %s | region: %s' % (name, W, H, VW, VH, 'gpu' if hw else 'software', os.environ.get('MODAL_REGION')))
 
             # Blender (mit Fenster) verbindet sich ueber einen lokalen Socket
             conn = loop.create_future()
@@ -357,16 +369,18 @@ def view():
             await say('Starting Blender ...')
             cmd = (['/opt/VirtualGL/bin/vglrun', '-d', 'egl'] if hw else []) + [
                 '/opt/blender/blender', '--factory-startup', '--gpu-backend', 'opengl', '--window-geometry', '0', '0', str(W), str(H),
-                '--python', '/opt/dreihoch/stream_view.py', '--', str(port), blend, str(W), str(H)]
+                '--python', '/opt/dreihoch/stream_view.py', '--', str(port), blend, str(W), str(H), str(VW), str(VH)]
             blender = await asyncio.create_subprocess_exec(
-                *cmd, env=dict(os.environ, DISPLAY=DISPLAY, OPTIX_CACHE_PATH='/cache/optix', LP_NUM_THREADS='6'),
+                *cmd, env=dict(os.environ, DISPLAY=DISPLAY, OPTIX_CACHE_PATH='/cache/optix', LP_NUM_THREADS='8', vblank_mode='0'),
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
             procs.append(blender)
 
             async def drain():
+                more = 0
                 async for line in blender.stdout:
                     s = line.decode('utf-8', 'replace').rstrip()
-                    if s and ('[view]' in s or 'Traceback' in s or 'rror:' in s): print(s[:300])
+                    if 'Traceback' in s: more = 8                        # die Zeilen nach "Traceback" mit ausgeben
+                    if s and (more > 0 or '[view]' in s or 'rror:' in s): print(s[:300]); more -= 1
             drainer = asyncio.create_task(drain())
             try:
                 reader, writer = await asyncio.wait_for(conn, timeout=240)
@@ -385,7 +399,7 @@ def view():
                     try: m = json.loads(line.decode('utf-8'))
                     except Exception: continue
                     if m.get('t') == 'ready':
-                        m['w'] = W; m['h'] = H; state['ready_at'] = time.time()
+                        m['w'] = VW; m['h'] = VH; state['ready_at'] = time.time()
                     if m.get('t') == 'hdframe':                          # 200-%-Standbild: Kopf, dann das Bild in Stuecken (<= 2 MiB je Nachricht)
                         data = await reader.readexactly(int(m['n']))
                         async with out_lock:
@@ -401,7 +415,7 @@ def view():
                 while not state['ready_at']: await asyncio.sleep(0.1)
                 ff = await asyncio.create_subprocess_exec(
                     'ffmpeg', '-loglevel', 'error', '-fflags', 'nobuffer', '-f', 'x11grab', '-draw_mouse', '0', '-framerate', str(VIEW_FPS),
-                    '-video_size', '%dx%d' % (W, H), '-i', DISPLAY, '-pix_fmt', 'yuvj420p', '-q:v', str(VIEW_JPEG_Q), '-threads', '2',
+                    '-video_size', '%dx%d' % (VW, VH), '-i', '%s+%d,%d' % (DISPLAY, X0, Y0), '-pix_fmt', 'yuvj420p', '-q:v', str(VIEW_JPEG_Q), '-threads', '2',
                     '-flush_packets', '1', '-f', 'image2pipe', '-c:v', 'mjpeg', 'pipe:1',
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
                 procs.append(ff)
@@ -418,8 +432,11 @@ def view():
                         last = frame
                         if not state['live']:
                             # solange Cycles noch laedt, ist der Viewport leer (einfarbig): erst zeigen, wenn Inhalt da ist
-                            if state['blank'] is None: state['blank'] = len(frame)
-                            if len(frame) < state['blank'] * 1.6 and time.time() - state['ready_at'] < 45: continue
+                            # Zuerst zeigt das Fenster die Szene im einfachen Modus, dann wird es leer (einfarbig = kleines JPEG),
+                            # dann erscheint das gerenderte Bild: "Inhalt" = deutlich groesser als das kleinste bisher gesehene Bild.
+                            state['held'] = frame; state['seen'] = state.get('seen', 0) + 1
+                            state['blank'] = min(state['blank'] or len(frame), len(frame))
+                            if not (state['seen'] > 1 and len(frame) > state['blank'] * 1.6): continue
                             state['live'] = True; state['input'] = time.time()
                             if state.get('pending_hd'):                  # 200 % war schon beim Laden eingeschaltet
                                 writer.write((json.dumps(state.pop('pending_hd')) + '\n').encode('utf-8'))
@@ -463,7 +480,13 @@ def view():
                     if blender.returncode is not None: return 'worker'
                     if state['in_flight'] >= VIEW_IN_FLIGHT and state.get('stuck', 0) > 3: state['in_flight'] = 0     # Bestaetigungen verloren
                     state['stuck'] = state.get('stuck', 0) + 1 if state['in_flight'] >= VIEW_IN_FLIGHT else 0
-                    if not state['live']: continue                              # laedt noch
+                    if not state['live']:                                       # laedt noch
+                        if state['ready_at'] and now - state['ready_at'] > 25 and state.get('held'):
+                            state['live'] = True; state['input'] = now          # Notbremse: zeigen, was da ist
+                            state['latest'] = state['held']; fresh.set()
+                            if state.get('pending_hd'): writer.write((json.dumps(state.pop('pending_hd')) + chr(10)).encode('utf-8'))
+                            print('[view] first image forced after 25s')
+                        continue
                     idle = now - state['input']
                     if idle >= IDLE_AFTER:
                         left = int(round(COUNTDOWN - (idle - IDLE_AFTER)))
