@@ -33,6 +33,7 @@ SUPABASE_URL = 'https://static.63.89.13.49.clients.your-server.de'
 # oeffentlicher (anon) Schluessel - derselbe wie im Viewer, nur zum Lesen der Projektzeile
 SUPABASE_ANON = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoiYW5vbiIsImlzcyI6InN1cGFiYXNlIiwiaWF0IjoxNzkyNDA2NDM4LCJleHAiOjE5NTAwODY0Mzh9.Muyz13I6F-ZRs3Waez3lGAEqtBjM41QZhumgr5A-CSY'
 
+VERSION = '54'         # wird im Browser neben der Seiten-Version angezeigt - bei jeder Aenderung an der Cloud hochzaehlen
 IDLE_AFTER = 30        # Sekunden ohne Eingabe, bis der Countdown erscheint
 COUNTDOWN = 30         # Sekunden Countdown, danach wird beendet
 SESSION_MAX = 20 * 60  # laengste Sitzung
@@ -151,6 +152,7 @@ def live():
                     if not line: return 'worker'
                     try: m = json.loads(line.decode('utf-8'))
                     except Exception: continue
+                    if m.get('t') == 'ready': m['srv'] = VERSION + ' (f12)'
                     if m.get('t') == 'frame':
                         data = await reader.readexactly(int(m['n']))
                         if m.get('first'): state['input'] = time.time()        # die Wartezeit aufs erste Bild zaehlt nicht als Leerlauf
@@ -399,7 +401,7 @@ def view():
                     try: m = json.loads(line.decode('utf-8'))
                     except Exception: continue
                     if m.get('t') == 'ready':
-                        m['w'] = VW; m['h'] = VH; state['ready_at'] = time.time()
+                        m['w'] = VW; m['h'] = VH; m['srv'] = VERSION; state['ready_at'] = time.time()
                     if m.get('t') == 'hdframe':                          # 200-%-Standbild: Kopf, dann das Bild in Stuecken (<= 2 MiB je Nachricht)
                         data = await reader.readexactly(int(m['n']))
                         async with out_lock:

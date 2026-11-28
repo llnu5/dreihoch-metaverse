@@ -30,11 +30,14 @@
   @media (max-width: 520px) { #chip b { display:none; } #hd { top:54px; } #title { max-width: calc(100vw - 170px); } }
   #hd { position:fixed; right:16px; top:58px; height:32px; padding:0 13px; border-radius:99px; font:600 12.5px var(--font); color:var(--label2); cursor:pointer; z-index:4; display:none; }
   #hd.on { background:var(--blue); border-color:var(--blue); color:#fff; }
+  #ver { position:fixed; right:8px; bottom:calc(5px + env(safe-area-inset-bottom,0px)); z-index:6; font:500 10px var(--font); color:rgba(255,255,255,.5); text-shadow:0 1px 2px rgba(0,0,0,.8); pointer-events:none; letter-spacing:.2px; }
   [hidden] { display:none !important; }
 </style>
 </head>
 <body>
 <canvas id="view"></canvas>
+<!-- Versionsnummer: bei JEDER Aenderung an der Seite hochzaehlen (auch PAGE_VERSION unten) -->
+<div id="ver">v54</div>
 <div id="title" class="glass">Live from Blender</div>
 <div id="chip" class="glass"><span class="dot"></span><span id="chip-t">Moving</span><b id="chip-n"></b></div>
 <button id="hd" class="glass" type="button" title="Render the still image at double resolution (sharper, takes longer)">200 %</button>
@@ -53,6 +56,7 @@
 (() => {
   const pid = new URLSearchParams(location.search).get('p');
   const WS = window.STREAM_WS;
+  const PAGE_VERSION = '54';                 // sichtbar unten rechts; die Cloud meldet ihre eigene Nummer dazu
   // Zwei Wege: VP = Blender-Viewport wird abgefilmt (schnell, wie lokal); sonst ein Rendervorgang je Bild mit Ueberrand.
   const QS = location.search;
   const VP = !!window.STREAM_WS_VIEW && (/[?&]vp=1(&|$)/.test(QS) || (!!window.STREAM_VIEWPORT_DEFAULT && !/[?&]f12=1(&|$)/.test(QS)));
@@ -261,7 +265,7 @@
       let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
       if (m.t === 'status') { gotStatus = true; if (state === 'connecting') cP.textContent = m.msg; else if (m.hd != null) { chipT.textContent = m.msg; chipN.textContent = ''; if (m.hd === 0) { hd = false; hdBtn.classList.remove('on'); } } }
       else if (m.t === 'hdframe') { hdMeta = m; hdParts = []; hdGot = 0; }
-      else if (m.t === 'ready') { if (pose) sendPose(); else { pose = m.pose; sent = { yaw: pose.yaw, pitch: pose.pitch, x: pose.x, y: pose.y, z: pose.z }; } sendHd(); }      // nach Reconnect an alter Stelle weiter
+      else if (m.t === 'ready') { if (m.srv) document.getElementById('ver').textContent = 'v' + PAGE_VERSION + ' · cloud ' + m.srv; if (pose) sendPose(); else { pose = m.pose; sent = { yaw: pose.yaw, pitch: pose.pitch, x: pose.x, y: pose.y, z: pose.z }; } sendHd(); }      // nach Reconnect an alter Stelle weiter
       else if (m.t === 'frame') meta = m;
       else if (m.t === 'idle') show('idle', 'Still there?', 'The cloud GPU shuts down to save costs.', m.left);
       else if (m.t === 'awake') show('live');
