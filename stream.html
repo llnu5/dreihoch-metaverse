@@ -47,12 +47,16 @@
   <button id="c-btn" hidden>Reconnect</button>
 </div>
 
-<script src="./config.js?v=2"></script>
+<script src="./config.js?v=3"></script>
 <script src="./gyro.js?v=1"></script>
 <script>
 (() => {
   const pid = new URLSearchParams(location.search).get('p');
   const WS = window.STREAM_WS;
+  // Zwei Wege: VP = Blender-Viewport wird abgefilmt (schnell, wie lokal); sonst ein Rendervorgang je Bild mit Ueberrand.
+  const QS = location.search;
+  const VP = !!window.STREAM_WS_VIEW && (/[?&]vp=1(&|$)/.test(QS) || (!!window.STREAM_VIEWPORT_DEFAULT && !/[?&]f12=1(&|$)/.test(QS)));
+  let vseq = 0, vshown = 0, vtimes = [], vlast = 0, vfinal = false, sessA = 0, reTimer = null;
   const cv = document.getElementById('view');
   const gl = cv.getContext('webgl', { alpha: false, antialias: false, preserveDrawingBuffer: true });
   const ctx = gl ? null : cv.getContext('2d');             // ohne WebGL: einfache Verschiebung (draw2d)
@@ -79,6 +83,10 @@
     cv.width = Math.round(innerWidth * dpr); cv.height = Math.round(innerHeight * dpr);
     draw();
     sendScreen();
+    // Viewport-Weg: der virtuelle Bildschirm hat das Format vom Verbindungsaufbau - aendert es sich deutlich, neu verbinden
+    if (VP && sessA && (state === 'live' || state === 'idle') && Math.abs(Math.log((cv.width / cv.height) / sessA)) > 0.12) {
+      clearTimeout(reTimer); reTimer = setTimeout(() => { if (Math.abs(Math.log((cv.width / cv.height) / sessA)) > 0.12) connect(); }, 700);
+    }
   }
   // Das Bild zeigt mehr, als der Bildschirm braucht (Ueberrand). Weicht die aktuelle Blickrichtung von der
   // des Bildes ab, wird es hier sofort perspektivisch richtig umgerechnet - ohne auf ein neues Bild aus der
@@ -152,7 +160,7 @@
   let hd = false; try { hd = localStorage.getItem('dh_stream_hd') === '1'; } catch (e) {}
   const hdBtn = document.getElementById('hd'); hdBtn.classList.toggle('on', hd);
   function sendScreen() {
-    if (ws && ws.readyState === 1) ws.send(JSON.stringify({ t: 'aspect', a: cv.width / cv.height, h: cv.height, q: hd ? 2 : 1 }));
+    if (ws && ws.readyState === 1) ws.send(JSON.stringify({ t: 'aspect', a: cv.width / cv.height, w: cv.width, h: cv.height, q: hd ? 2 : 1 }));
   }
   hdBtn.addEventListener('click', () => {
     hd = !hd; hdBtn.classList.toggle('on', hd); try { localStorage.setItem('dh_stream_hd', hd ? '1' : '0'); } catch (e) {}
@@ -166,7 +174,7 @@
   function touch() {            // Kamera wurde veraendert -> gedrosselt senden
     dirty = true;
     if (sendTimer) return;
-    sendTimer = setTimeout(() => { sendTimer = null; if (dirty) sendPose(); }, 70);
+    sendTimer = setTimeout(() => { sendTimer = null; if (dirty) sendPose(); }, VP ? 33 : 70);
   }
   function stay() { if (state === 'idle' && ws && ws.readyState === 1) ws.send(JSON.stringify({ t: 'stay' })); }
 
@@ -178,11 +186,27 @@
     setTimeout(() => { if (mine === attempt && state === 'connecting' && !gotStatus) cP.textContent = 'Cloud GPUs are busy right now – still waiting for a free one …'; }, 15000);
     chip.style.display = 'none'; hdBtn.style.display = 'none';
     try { if (ws) ws.close(); } catch (e) {}
-    ws = new WebSocket(WS + '?p=' + encodeURIComponent(pid));
+    ws = new WebSocket((VP ? window.STREAM_WS_VIEW : WS) + '?p=' + encodeURIComponent(pid));
+    sessA = cv.width / cv.height; vseq = 0; vshown = 0; vtimes = [];
     ws.binaryType = 'blob';
     ws.onopen = () => sendScreen();
     let parts = [], got = 0;
     ws.onmessage = async (ev) => {
+      if (typeof ev.data !== 'string' && VP) {
+        // Viewport-Weg: jedes Bild ist ein fertiges JPEG des Blender-Viewports
+        const seq = ++vseq, sockNow = ws; let bmp = null;
+        try { bmp = await createImageBitmap(ev.data); } catch (e) {}
+        try { if (sockNow.readyState === 1) sockNow.send('{"t":"ack"}'); } catch (e) {}      // bestaetigen: der Server schickt nie mehr als ein paar Bilder voraus
+        if (!bmp || seq < vshown || sockNow !== ws) { if (bmp && bmp.close) bmp.close(); return; }
+        vshown = seq;
+        const old = frame && frame.img; frame = { img: bmp, m: null }; draw();
+        if (gl && old && old.close) old.close();
+        const now = performance.now(); vlast = now; vtimes.push(now); while (vtimes.length && now - vtimes[0] > 1000) vtimes.shift();
+        if (state === 'connecting') show('live');
+        chip.style.display = 'flex'; chip.classList.remove('final'); vfinal = false;
+        chipT.textContent = 'Rendering'; chipN.textContent = vtimes.length + ' fps';
+        return;
+      }
       if (typeof ev.data !== 'string') {
         const m = meta; let bmp;
         parts.push(ev.data); got += ev.data.size;                                  // grosse Bilder kommen in Stuecken
@@ -268,7 +292,8 @@
       let dy = pose.yaw - sent.yaw; dy = Math.atan2(Math.sin(dy), Math.cos(dy));
       const dev = Math.max(Math.abs(dy) * Math.cos(pose.pitch), Math.abs(pose.pitch - sent.pitch));
       const gyro = !!(G && G.active), wide = !!(frame && frame.m && frame.m.oth);
-      if (dev > (wide ? REQ_WIDE : REQ_NONE)) touch();
+      if (VP) { if (dev > (gyro ? 0.006 : 0.0004)) touch(); }        // Viewport-Weg: jede Aenderung sofort; beim Handy ~0,35 Grad Totzone gegen Zittern
+      else if (dev > (wide ? REQ_WIDE : REQ_NONE)) touch();
       else if (dev > 2e-4 && !gyro && state === 'live' && t - lastManual > 220) touch();   // Maus/Finger losgelassen: genau diese Richtung fertig rechnen
     }
     if (pose && state === 'live') {
@@ -278,7 +303,10 @@
         pose.x += (cy * f + sy * r) * s; pose.y += (sy * f - cy * r) * s; pose.z += u * s; touch();
       }
     }
-    if (pose && frame && (pose.yaw !== drawnYaw || pose.pitch !== drawnPitch)) draw();
+    if (pose && frame && !VP && (pose.yaw !== drawnYaw || pose.pitch !== drawnPitch)) draw();
+    if (VP && !vfinal && state === 'live' && vlast && t - vlast > 1200) {                  // seit >1 s kein neues Bild: das Standbild ist fertig
+      vfinal = true; chip.classList.add('final'); chipT.textContent = 'Final image'; chipN.textContent = '';
+    }
     requestAnimationFrame(tick);
   }
 

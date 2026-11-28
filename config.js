@@ -13,3 +13,6 @@ window.PROJECT_ID = new URLSearchParams(location.search).get('p') || null;
 window.STORAGE_BASE = window.SUPABASE_URL + '/storage/v1/object/public/models/';
 // Blender-Streaming (stream.html): WebSocket der Modal-App "dreihoch-stream" (cloud/stream_app.py)
 window.STREAM_WS = 'wss://linus-36749--dreihoch-stream-live.eu-west.modal.run/ws';
+// Stream ueber den Blender-Viewport (schneller, wie lokal). stream.html?...&vp=1 erzwingt ihn, &f12=1 den alten Weg.
+window.STREAM_WS_VIEW = 'wss://linus-36749--dreihoch-stream-view.eu-west.modal.run/ws';
+window.STREAM_VIEWPORT_DEFAULT = false;

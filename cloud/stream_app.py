@@ -218,3 +218,270 @@ def live():
             except Exception: pass
 
     return web
+
+
+# =====================================================================================================
+#  Zweiter Weg: Stream ueber den Blender-VIEWPORT (wie lokal am Rechner)
+#
+#  Blender laeuft MIT Fenster auf einem unsichtbaren Bildschirm (Xvfb), der 3D-Viewport steht im
+#  Render-Modus (Cycles auf der GPU). Die Cycles-Sitzung bleibt bestehen und jede neue Kamera-Lage bricht
+#  das laufende Bild sofort ab - kein kompletter Rendervorgang je Bild wie in live(). ffmpeg filmt den
+#  Bildschirm ab, jedes GEAENDERTE Bild geht als JPEG an den Browser.
+#  Getestet 2026-11-28 (TAOAM, RTX PRO 6000, 1280x720): 12-14 neue Bilder/s in voller Aufloesung.
+# =====================================================================================================
+VIEW_MAX_PIXELS = 1000000      # Groesse des virtuellen Bildschirms (richtet sich nach dem Fenster des Besuchers)
+VIEW_FPS = 30                  # so oft wird der Bildschirm abgegriffen
+VIEW_JPEG_Q = 5                # ffmpeg -q:v (2 = beste Qualitaet ... 31)
+VIEW_IN_FLIGHT = 3             # hoechstens so viele Bilder unterwegs, die der Browser noch nicht bestaetigt hat
+
+VGL = ("URL=$(curl -s https://api.github.com/repos/VirtualGL/virtualgl/releases/latest | grep browser_download_url "
+       "| grep '/virtualgl_.*amd64.deb' | head -1 | cut -d'\"' -f4) && echo VirtualGL: $URL && wget -q $URL -O /tmp/vgl.deb "
+       "&& (dpkg -i /tmp/vgl.deb || apt-get -f install -y) && rm /tmp/vgl.deb")
+
+view_image = (
+    modal.Image.debian_slim(python_version='3.11')
+    .apt_install('wget', 'xz-utils', 'xorg', 'xvfb', 'xauth', 'libgl1-mesa-dri', 'libglx-mesa0', 'mesa-utils', 'libegl1', 'libxkbcommon0',
+                 'libgl1', 'libsm6', 'libgomp1', 'libxi6', 'libxxf86vm1', 'libxfixes3', 'libxrender1',
+                 'curl', 'ca-certificates', 'libglu1-mesa', 'libxv1', 'libxtst6', 'ffmpeg')
+    .run_commands(
+        'wget -q %s -O /tmp/blender.tar.xz' % BLENDER_URL,
+        'mkdir -p /opt/blender && tar -xf /tmp/blender.tar.xz -C /opt/blender --strip-components=1',
+        'rm /tmp/blender.tar.xz',
+        VGL,
+    )
+    .pip_install('fastapi[standard]')
+    .add_local_file(str(HERE / 'stream_view.py'), '/opt/dreihoch/stream_view.py')
+)
+
+
+@app.function(image=view_image, gpu=GPU, cpu=6.0, memory=24576, timeout=SESSION_MAX + 300, scaledown_window=5,
+              max_containers=MAX_VIEWERS, volumes={'/cache': cache}, region=REGION, routing_region=ROUTING)
+@modal.asgi_app()
+def view():
+    import asyncio, json, subprocess, time, urllib.request
+    from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+
+    web = FastAPI(title='Dreihoch Stream (viewport)')
+    DISPLAY = ':99'
+
+    def gpu_name():
+        try:
+            out = subprocess.check_output(['nvidia-smi', '--query-gpu=name', '--format=csv,noheader'], timeout=10).decode().strip()
+            return out.splitlines()[0].replace('NVIDIA ', '') if out else '?'
+        except Exception:
+            return '?'
+
+    def get_project(pid):
+        h = {'apikey': SUPABASE_ANON, 'Authorization': 'Bearer ' + SUPABASE_ANON}
+        url = SUPABASE_URL + '/rest/v1/projects?id=eq.%s&select=id,name,type,file_path,version' % pid
+        with urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=30) as r:
+            rows = json.loads(r.read().decode('utf-8'))
+        return rows[0] if rows else None
+
+    def find_scene(row):
+        try: cache.reload()
+        except Exception as e: print('[view] volume reload:', e)
+        path = '/cache/stream/%s_v%s.blend' % (row['id'], row.get('version') or 1)
+        return path if os.path.exists(path) else None
+
+    def gpu_graphics():
+        """Zeichnet die Oberflaeche ueber die GPU (VirtualGL)? Sonst Software-Grafik - beides ist getestet."""
+        try:
+            out = subprocess.run(['/opt/VirtualGL/bin/vglrun', '-d', 'egl', 'glxinfo', '-B'], capture_output=True, text=True, timeout=15,
+                                 env=dict(os.environ, DISPLAY=DISPLAY)).stdout
+            return 'NVIDIA' in out
+        except Exception:
+            return False
+
+    def screen_size(cw, ch):
+        """Bildschirmgroesse passend zum Fenster des Besuchers, gedeckelt auf VIEW_MAX_PIXELS."""
+        cw = max(240.0, min(4096.0, float(cw))); ch = max(240.0, min(4096.0, float(ch)))
+        k = min(1.0, (VIEW_MAX_PIXELS / (cw * ch)) ** 0.5)
+        return max(320, int(cw * k / 2) * 2), max(320, int(ch * k / 2) * 2)
+
+    @web.websocket('/ws')
+    async def ws(sock: WebSocket, p: str = ''):
+        await sock.accept()
+        loop = asyncio.get_running_loop()
+        procs = []; server = None
+        t_start = time.time()
+
+        async def say(msg, **kw):
+            await sock.send_text(json.dumps(dict(t='status', msg=msg, **kw)))
+
+        async def bye(reason, msg):
+            try: await sock.send_text(json.dumps({'t': 'bye', 'reason': reason, 'msg': msg, 'seconds': int(time.time() - t_start)}))
+            except Exception: pass
+
+        try:
+            name = await loop.run_in_executor(None, gpu_name)
+            await say('Cloud GPU is up (%s) ...' % name)
+            row = await loop.run_in_executor(None, get_project, p) if p else None
+            if not row or row.get('type') != 'stream':
+                await bye('error', 'This project cannot be streamed.'); return
+            await say('Loading scene ...')
+            blend = await loop.run_in_executor(None, find_scene, row)
+            if not blend:
+                await bye('error', 'The scene file of this project is missing in the cloud.'); return
+
+            # Der Browser meldet als Erstes die Groesse seines Fensters
+            cw, ch = 1280, 720
+            try:
+                first = json.loads(await asyncio.wait_for(sock.receive_text(), timeout=3.0))
+                if first.get('t') == 'aspect' and first.get('h'):
+                    ch = float(first['h']); cw = float(first.get('w') or ch * float(first.get('a', 16 / 9)))
+            except Exception:
+                pass
+            W, H = screen_size(cw, ch)
+
+            # unsichtbarer Bildschirm
+            for f in ('/tmp/.X99-lock', '/tmp/.X11-unix/X99'):
+                try: os.remove(f)
+                except Exception: pass
+            procs.append(await asyncio.create_subprocess_exec('Xvfb', DISPLAY, '-screen', '0', '%dx%dx24' % (W, H), '-nolisten', 'tcp', '-ac',
+                                                              stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL))
+            for _ in range(60):
+                if os.path.exists('/tmp/.X11-unix/X99'): break
+                await asyncio.sleep(0.1)
+            hw = await loop.run_in_executor(None, gpu_graphics)
+            print('[view] gpu: %s | screen %dx%d | graphics: %s | region: %s' % (name, W, H, 'gpu' if hw else 'software', os.environ.get('MODAL_REGION')))
+
+            # Blender (mit Fenster) verbindet sich ueber einen lokalen Socket
+            conn = loop.create_future()
+
+            async def on_worker(reader, writer):
+                if not conn.done(): conn.set_result((reader, writer))
+            server = await asyncio.start_server(on_worker, '127.0.0.1', 0)
+            port = server.sockets[0].getsockname()[1]
+            os.makedirs('/cache/optix', exist_ok=True)
+            await say('Starting Blender ...')
+            cmd = (['/opt/VirtualGL/bin/vglrun', '-d', 'egl'] if hw else []) + [
+                '/opt/blender/blender', '--factory-startup', '--gpu-backend', 'opengl', '--window-geometry', '0', '0', str(W), str(H),
+                '--python', '/opt/dreihoch/stream_view.py', '--', str(port), blend, str(W), str(H)]
+            blender = await asyncio.create_subprocess_exec(
+                *cmd, env=dict(os.environ, DISPLAY=DISPLAY, OPTIX_CACHE_PATH='/cache/optix', LP_NUM_THREADS='6'),
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+            procs.append(blender)
+
+            async def drain():
+                async for line in blender.stdout:
+                    s = line.decode('utf-8', 'replace').rstrip()
+                    if s and ('[view]' in s or 'Traceback' in s or 'rror:' in s): print(s[:300])
+            drainer = asyncio.create_task(drain())
+            try:
+                reader, writer = await asyncio.wait_for(conn, timeout=240)
+            except asyncio.TimeoutError:
+                await bye('error', 'Blender did not start.'); return
+
+            state = {'input': time.time(), 'idle': False, 'frames': 0, 'in_flight': 0, 'latest': None, 'blank': None, 'live': False, 'ready_at': 0.0}
+            fresh = asyncio.Event()
+
+            async def from_worker():
+                while True:
+                    line = await reader.readline()
+                    if not line: return 'worker'
+                    try: m = json.loads(line.decode('utf-8'))
+                    except Exception: continue
+                    if m.get('t') == 'ready':
+                        m['w'] = W; m['h'] = H; state['ready_at'] = time.time()
+                    await sock.send_text(json.dumps(m))
+                    if m.get('t') == 'error': return 'worker'
+
+            async def grab():
+                """Bildschirm abfilmen; nur Bilder weitergeben, die sich vom vorigen unterscheiden."""
+                while not state['ready_at']: await asyncio.sleep(0.1)
+                ff = await asyncio.create_subprocess_exec(
+                    'ffmpeg', '-loglevel', 'error', '-fflags', 'nobuffer', '-f', 'x11grab', '-draw_mouse', '0', '-framerate', str(VIEW_FPS),
+                    '-video_size', '%dx%d' % (W, H), '-i', DISPLAY, '-pix_fmt', 'yuvj420p', '-q:v', str(VIEW_JPEG_Q), '-threads', '2',
+                    '-flush_packets', '1', '-f', 'image2pipe', '-c:v', 'mjpeg', 'pipe:1',
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+                procs.append(ff)
+                buf = bytearray(); last = None
+                while True:
+                    chunk = await ff.stdout.read(262144)
+                    if not chunk: return 'ffmpeg'
+                    buf += chunk
+                    while True:
+                        i = buf.find(b'\xff\xd9')
+                        if i < 0: break
+                        frame = bytes(buf[:i + 2]); del buf[:i + 2]
+                        if frame == last: continue                       # Bildschirm unveraendert
+                        last = frame
+                        if not state['live']:
+                            # solange Cycles noch laedt, ist der Viewport leer (einfarbig): erst zeigen, wenn Inhalt da ist
+                            if state['blank'] is None: state['blank'] = len(frame)
+                            if len(frame) < state['blank'] * 1.6 and time.time() - state['ready_at'] < 45: continue
+                            state['live'] = True; state['input'] = time.time()
+                            print('[view] first image %.1fs after ready, %.1fs after connect' % (time.time() - state['ready_at'], time.time() - t_start))
+                        state['latest'] = frame; fresh.set()
+
+            async def push():
+                """Immer nur das NEUESTE Bild schicken; staut es sich beim Besucher, werden Bilder ausgelassen."""
+                while True:
+                    await fresh.wait(); fresh.clear()
+                    while state['in_flight'] >= VIEW_IN_FLIGHT: await asyncio.sleep(0.004)
+                    frame = state['latest']
+                    if frame is None: continue
+                    state['latest'] = None; state['in_flight'] += 1; state['frames'] += 1
+                    await sock.send_bytes(frame)
+
+            async def from_client():
+                while True:
+                    try: txt = await sock.receive_text()
+                    except WebSocketDisconnect: return 'client'
+                    try: m = json.loads(txt)
+                    except Exception: continue
+                    t = m.get('t')
+                    if t == 'ack': state['in_flight'] = max(0, state['in_flight'] - 1)
+                    elif t == 'pose':
+                        state['input'] = time.time()
+                        writer.write((json.dumps(m) + '\n').encode('utf-8')); await writer.drain()
+                    elif t == 'stay': state['input'] = time.time()
+                    elif t == 'quit': return 'client'
+
+            async def watchdog():
+                while True:
+                    await asyncio.sleep(1.0)
+                    now = time.time()
+                    if now - t_start > SESSION_MAX: return 'limit'
+                    if blender.returncode is not None: return 'worker'
+                    if state['in_flight'] >= VIEW_IN_FLIGHT and state.get('stuck', 0) > 3: state['in_flight'] = 0     # Bestaetigungen verloren
+                    state['stuck'] = state.get('stuck', 0) + 1 if state['in_flight'] >= VIEW_IN_FLIGHT else 0
+                    if not state['live']: continue                              # laedt noch
+                    idle = now - state['input']
+                    if idle >= IDLE_AFTER:
+                        left = int(round(COUNTDOWN - (idle - IDLE_AFTER)))
+                        if left <= 0: return 'idle'
+                        state['idle'] = True
+                        await sock.send_text(json.dumps({'t': 'idle', 'left': left}))
+                    elif state['idle']:
+                        state['idle'] = False
+                        await sock.send_text(json.dumps({'t': 'awake'}))
+
+            tasks = [asyncio.create_task(c()) for c in (from_worker, from_client, watchdog, grab, push)]
+            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for t in pending: t.cancel()
+            try: reason = next(iter(done)).result()
+            except Exception as e: reason = 'error'; print('[view] task error:', repr(e)[:200])
+            drainer.cancel()
+            if reason != 'client':
+                await bye(reason, {'idle': 'Stopped after inactivity.', 'limit': 'Session time limit reached.', 'worker': 'Blender stopped.',
+                                   'ffmpeg': 'The video capture stopped.'}.get(reason, 'Something went wrong.'))
+            print('[view] session end: %s after %ds, %d frames' % (reason, time.time() - t_start, state['frames']))
+        except WebSocketDisconnect:
+            pass
+        except Exception as e:
+            print('[view] error:', repr(e)[:300])
+            await bye('error', str(e)[:200])
+        finally:
+            for pr in reversed(procs):
+                if pr.returncode is None:
+                    try: pr.kill()
+                    except Exception: pass
+            if server is not None: server.close()
+            try: await sock.close()
+            except Exception: pass
+            try: await loop.run_in_executor(None, cache.commit)               # OptiX-Kernel-Cache behalten
+            except Exception: pass
+
+    return web
