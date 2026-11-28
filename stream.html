@@ -37,11 +37,11 @@
 <body>
 <canvas id="view"></canvas>
 <!-- Versionsnummer: bei JEDER Aenderung an der Seite hochzaehlen (auch PAGE_VERSION unten) -->
-<div id="ver">v54</div>
+<div id="ver">v55</div>
 <div id="title" class="glass">Live from Blender</div>
 <div id="chip" class="glass"><span class="dot"></span><span id="chip-t">Moving</span><b id="chip-n"></b></div>
 <button id="hd" class="glass" type="button" title="Render the still image at double resolution (sharper, takes longer)">200 %</button>
-<div id="hud" class="glass"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> move &nbsp; <kbd>Q</kbd><kbd>E</kbd> down / up<br>Drag = look around &nbsp; <kbd>1</kbd>–<kbd>4</kbd> speed</div>
+<div id="hud" class="glass"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> move &nbsp; <kbd>Q</kbd><kbd>E</kbd> down / up<br>Drag = look around &nbsp; <kbd>1</kbd>–<kbd>4</kbd> speed &nbsp; <kbd>R</kbd> reset</div>
 <div id="card" class="glass">
   <div class="spin" id="spin"></div>
   <h1 id="c-h">Starting …</h1>
@@ -51,17 +51,18 @@
 </div>
 
 <script src="./config.js?v=4"></script>
-<script src="./gyro.js?v=1"></script>
+<script src="./gyro.js?v=55"></script>
 <script>
 (() => {
   const pid = new URLSearchParams(location.search).get('p');
   const WS = window.STREAM_WS;
-  const PAGE_VERSION = '54';                 // sichtbar unten rechts; die Cloud meldet ihre eigene Nummer dazu
+  const PAGE_VERSION = '55';                 // sichtbar unten rechts; die Cloud meldet ihre eigene Nummer dazu
   // Zwei Wege: VP = Blender-Viewport wird abgefilmt (schnell, wie lokal); sonst ein Rendervorgang je Bild mit Ueberrand.
   const QS = location.search;
   const VP = !!window.STREAM_WS_VIEW && (/[?&]vp=1(&|$)/.test(QS) || (!!window.STREAM_VIEWPORT_DEFAULT && !/[?&]f12=1(&|$)/.test(QS)));
   let vseq = 0, vshown = 0, vtimes = [], vlast = 0, vfinal = false, sessA = 0, reTimer = null;
   let lastClose = '';
+  let bounds = null, home = null;                      // erlaubter Bereich der Kamera (von Blender gemeldet) und Startansicht
   let xrHold = 0;                                      // bis zu diesem Zeitpunkt (performance.now) loest ein Formatwechsel keine Neuverbindung aus
   let hdMeta = null, hdParts = [], hdGot = 0;          // 200-%-Standbild, das gerade eintrifft (Kopf + Stuecke)
   const cv = document.getElementById('view');
@@ -178,7 +179,7 @@
   });
   function sendPose() {
     if (!ws || ws.readyState !== 1 || !pose) return;
-    ws.send(JSON.stringify({ t: 'pose', x: pose.x, y: pose.y, z: pose.z, yaw: pose.yaw, pitch: pose.pitch }));
+    ws.send(JSON.stringify({ t: 'pose', x: pose.x, y: pose.y, z: pose.z, yaw: pose.yaw, pitch: pose.pitch, s: xr ? 'x' : (G && G.active ? 'g' : 'm') }));
     dirty = false; sent = { yaw: pose.yaw, pitch: pose.pitch, x: pose.x, y: pose.y, z: pose.z };
   }
   function touch() {            // Kamera wurde veraendert -> gedrosselt senden
@@ -265,7 +266,8 @@
       let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
       if (m.t === 'status') { gotStatus = true; if (state === 'connecting') cP.textContent = m.msg; else if (m.hd != null) { chipT.textContent = m.msg; chipN.textContent = ''; if (m.hd === 0) { hd = false; hdBtn.classList.remove('on'); } } }
       else if (m.t === 'hdframe') { hdMeta = m; hdParts = []; hdGot = 0; }
-      else if (m.t === 'ready') { if (m.srv) document.getElementById('ver').textContent = 'v' + PAGE_VERSION + ' · cloud ' + m.srv; if (pose) sendPose(); else { pose = m.pose; sent = { yaw: pose.yaw, pitch: pose.pitch, x: pose.x, y: pose.y, z: pose.z }; } sendHd(); }      // nach Reconnect an alter Stelle weiter
+      else if (m.t === 'ready') { if (m.srv) document.getElementById('ver').textContent = 'v' + PAGE_VERSION + ' · cloud ' + m.srv; if (pose) sendPose(); else { pose = m.pose; sent = { yaw: pose.yaw, pitch: pose.pitch, x: pose.x, y: pose.y, z: pose.z }; }
+        if (m.bounds) bounds = m.bounds; if (!home) home = Object.assign({}, m.pose); sendHd(); }      // nach Reconnect an alter Stelle weiter
       else if (m.t === 'frame') meta = m;
       else if (m.t === 'idle') show('idle', 'Still there?', 'The cloud GPU shuts down to save costs.', m.left);
       else if (m.t === 'awake') show('live');
@@ -295,6 +297,7 @@
   addEventListener('keydown', (e) => {
     stay();
     const d = /^(?:Digit|Numpad)([1-4])$/.exec(e.code); if (d) { speed = SPEEDS[+d[1] - 1]; return; }
+    if (e.code === 'KeyR' || e.code === 'Home') { goHome(); return; }
     keys[e.code] = true;
   });
   addEventListener('keyup', (e) => { keys[e.code] = false; });
@@ -315,7 +318,24 @@
       onStart: () => { gyroAligned = false; if (xr) xr.session.end(); stay(); },
       onRecenter: () => { G.align(baseYaw); stay(); },
       onWalk: (on) => { keys.KeyW = on; if (on) stay(); },
+      onHome: goHome,
     });
+  }
+
+  // ---- Zurueck zur Startansicht (Handy: Haus-Knopf, Rechner: Taste R) und Begrenzung auf den Bereich des Modells
+  function goHome() {
+    if (!pose || !home) return;
+    Object.assign(pose, home);
+    if (xr) xr.base = null;                                  // Raum-Modus: an der Startansicht neu verankern
+    gyroAligned = false; gMoving = false; gAnchor = null;
+    sendPose(); stay();
+  }
+  function clampPose() {
+    if (!bounds || !pose) return;
+    const cx = Math.max(bounds[0], Math.min(bounds[3], pose.x)), cy = Math.max(bounds[1], Math.min(bounds[4], pose.y)), cz = Math.max(bounds[2], Math.min(bounds[5], pose.z));
+    if (cx === pose.x && cy === pose.y && cz === pose.z) return;
+    if (xr && xr.base) { xr.base.x += cx - pose.x; xr.base.y += cy - pose.y; xr.base.z += cz - pose.z; }     // an der Grenze nicht "weiterlaufen"
+    pose.x = cx; pose.y = cy; pose.z = cz;
   }
 
   // ---- Handy im Raum bewegen: geht man mit dem Handy durch den echten Raum, geht die Kamera mit (1:1 in Metern) -
@@ -351,10 +371,15 @@
       const p = vp.transform.position, q = vp.transform.orientation;
       const fx = -2 * (q.x * q.z + q.w * q.y), fy = -2 * (q.y * q.z - q.w * q.x), fz = -(1 - 2 * (q.x * q.x + q.y * q.y));   // Blickrichtung des Geraets
       const yawX = Math.atan2(-fz, fx), pitch = Math.asin(Math.max(-1, Math.min(1, fy)));
+      // Ortung verloren oder gesprungen (> 0,4 m von einem Bild zum naechsten): nicht mitspringen, sondern an Ort und Stelle neu verankern
+      const jump = xr.lastP && Math.hypot(p.x - xr.lastP[0], p.y - xr.lastP[1], p.z - xr.lastP[2]) > 0.4;
+      if (xr.base && (jump || vp.emulatedPosition)) { xr.base = { x: pose.x, y: pose.y, z: pose.z }; xr.p0 = [p.x, p.y, p.z]; }
+      xr.lastP = [p.x, p.y, p.z];
       if (!xr.base) { xr.base = { x: pose.x, y: pose.y, z: pose.z }; xr.p0 = [p.x, p.y, p.z]; xr.yawOff = pose.yaw - yawX; }      // Raum stabilisieren
       const dx = p.x - xr.p0[0], dy = -(p.z - xr.p0[2]), dz = p.y - xr.p0[1], c = Math.cos(xr.yawOff), sn = Math.sin(xr.yawOff);
       pose.x = xr.base.x + c * dx - sn * dy; pose.y = xr.base.y + sn * dx + c * dy; pose.z = xr.base.z + dz;
       pose.yaw = yawX + xr.yawOff; pose.pitch = Math.max(-1.45, Math.min(1.45, pitch));
+      clampPose();
     }
     tick(t, true);
   }
@@ -408,7 +433,7 @@
         const mx = (cy * f + sy * r) * s, my = (sy * f - cy * r) * s, mz = u * s;
         pose.x += mx; pose.y += my; pose.z += mz;
         if (xr && xr.base) { xr.base.x += mx; xr.base.y += my; xr.base.z += mz; }
-        touch();
+        clampPose(); touch();
       }
     }
     if (pose && frame && !VP && (pose.yaw !== drawnYaw || pose.pitch !== drawnPitch)) draw();

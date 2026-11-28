@@ -71,6 +71,28 @@ def view():
     return None, None, None
 
 
+def scene_bounds(sc, start):
+    """Bereich, in dem sich die Kamera bewegen darf: die Ausdehnung der sichtbaren Objekte (ohne Ausreisser wie riesige
+    Boden- oder Himmelsflaechen) plus Rand. Verhindert, dass man sich im Leeren verliert."""
+    lo = [[], [], []]; hi = [[], [], []]
+    for o in sc.objects:
+        try:
+            if o.type != 'MESH' or o.hide_render or not o.visible_get(): continue
+            cs = [o.matrix_world @ Vector(c) for c in o.bound_box]
+        except Exception: continue
+        for i in range(3):
+            lo[i].append(min(c[i] for c in cs)); hi[i].append(max(c[i] for c in cs))
+    if len(lo[0]) < 3: return None
+    out_lo = []; out_hi = []
+    for i in range(3):
+        a = sorted(lo[i]); b = sorted(hi[i]); n = len(a)
+        l = a[int(n * 0.03)]; h = b[min(n - 1, int(n * 0.97))]
+        m = 2.0 + 0.2 * (h - l) if i < 2 else 0.0                       # waagerecht grosszuegig, senkrecht eng
+        out_lo.append(min(l - m, start[i] - 1.5) if i < 2 else min(l + 0.15, start[i] - 0.3))
+        out_hi.append(max(h + m, start[i] + 1.5) if i < 2 else max(h + 0.5, start[i] + 0.3))
+    return [round(v, 3) for v in out_lo + out_hi]
+
+
 def pose_matrix(p):
     cy, sy, cp, sp = math.cos(p['yaw']), math.sin(p['yaw']), math.cos(p['pitch']), math.sin(p['pitch'])
     fwd = Vector((cp * cy, cp * sy, sp))
@@ -292,7 +314,10 @@ def _step():
         pose = {'x': base.translation.x, 'y': base.translation.y, 'z': base.translation.z,
                 'yaw': math.atan2(f.y, f.x), 'pitch': math.asin(max(-1.0, min(1.0, f.z)))}
         S['pose'] = pose; S['last_pose_t'] = time.time()
-        send({'t': 'ready', 'pose': pose, 'gpu': S.get('gpu'), 'mode': 'viewport', 'w': VW, 'h': VH})
+        try: bounds = scene_bounds(sc, (pose['x'], pose['y'], pose['z']))
+        except Exception as e: bounds = None; print('[view] bounds:', e, flush=True)
+        print('[view] bounds', bounds, flush=True)
+        send({'t': 'ready', 'pose': pose, 'gpu': S.get('gpu'), 'mode': 'viewport', 'w': VW, 'h': VH, 'bounds': bounds})
         print('[view] viewport %dx%d rendered, lens %.1f, %s, move pixel %s' % (region.width, region.height, space.lens, S.get('gpu'), MOVE_PIXEL), flush=True)
         bpy.app.timers.register(pump, first_interval=0.05, persistent=True)
         return None

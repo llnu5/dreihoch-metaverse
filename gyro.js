@@ -108,14 +108,17 @@
   var ICON_PHONE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="7.5" y="3" width="9" height="18" rx="2.2"/><path d="M2.5 9.5c-1 1.6-1 3.4 0 5M21.5 9.5c1 1.6 1 3.4 0 5"/></svg>';
   var ICON_WALK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5.5 11.5 12 5l6.5 6.5"/></svg>';
 
+  var ICON_HOME = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 11l8-7 8 7"/><path d="M6.5 9.5V20h11V9.5"/></svg>';
+
   function mountBar(opts) {
     opts = opts || {};
     if (!touchUI || document.getElementById('dh-mbar')) return null;
     var st = document.createElement('style'); st.textContent = CSS; document.head.appendChild(st);
     document.body.classList.add('dh-touch');
     var bar = document.createElement('div'); bar.id = 'dh-mbar';
-    bar.innerHTML = (supported ? '<button class="dh-gyro" type="button">' + ICON_PHONE + '<span>Move phone to look around</span></button>' +
+    bar.innerHTML = (supported ? '<button class="dh-gyro" type="button">' + ICON_PHONE + '<span>Look around</span></button>' +
                                  '<button class="dh-rec" type="button" hidden>Recenter</button>' : '') +
+                    (opts.onHome ? '<button class="dh-home" type="button" aria-label="Back to the start view" style="padding:0;width:46px;justify-content:center">' + ICON_HOME + '</button>' : '') +
                     '<button class="dh-walk" type="button" aria-label="Hold to walk">' + ICON_WALK + '</button>';
     document.body.appendChild(bar);
     var msg = document.createElement('div'); msg.id = 'dh-mmsg'; msg.hidden = true; document.body.appendChild(msg);
@@ -135,6 +138,8 @@
       });
       bR.addEventListener('click', function () { if (opts.onRecenter) opts.onRecenter(); });
     }
+    var bH = bar.querySelector('.dh-home');
+    if (bH) bH.addEventListener('click', function () { opts.onHome(); });
     function walk(on) { bW.classList.toggle('down', on); if (opts.onWalk) opts.onWalk(on); }
     bW.addEventListener('pointerdown', function (e) { e.preventDefault(); try { bW.setPointerCapture(e.pointerId); } catch (x) {} walk(true); });
     ['pointerup', 'pointercancel', 'lostpointercapture'].forEach(function (n) { bW.addEventListener(n, function () { walk(false); }); });

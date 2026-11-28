@@ -33,7 +33,7 @@ SUPABASE_URL = 'https://static.63.89.13.49.clients.your-server.de'
 # oeffentlicher (anon) Schluessel - derselbe wie im Viewer, nur zum Lesen der Projektzeile
 SUPABASE_ANON = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoiYW5vbiIsImlzcyI6InN1cGFiYXNlIiwiaWF0IjoxNzkyNDA2NDM4LCJleHAiOjE5NTAwODY0Mzh9.Muyz13I6F-ZRs3Waez3lGAEqtBjM41QZhumgr5A-CSY'
 
-VERSION = '54'         # wird im Browser neben der Seiten-Version angezeigt - bei jeder Aenderung an der Cloud hochzaehlen
+VERSION = '55'         # wird im Browser neben der Seiten-Version angezeigt - bei jeder Aenderung an der Cloud hochzaehlen
 IDLE_AFTER = 30        # Sekunden ohne Eingabe, bis der Countdown erscheint
 COUNTDOWN = 30         # Sekunden Countdown, danach wird beendet
 SESSION_MAX = 20 * 60  # laengste Sitzung
@@ -390,7 +390,8 @@ def view():
                 await bye('error', 'Blender did not start.'); return
 
             state = {'input': time.time(), 'idle': False, 'frames': 0, 'in_flight': 0, 'latest': None, 'blank': None, 'live': False, 'ready_at': 0.0,
-                     'grabbed': 0, 'pose_t': 0.0, 'lat': [], 'hd_hold': False}
+                     'grabbed': 0, 'pose_t': 0.0, 'lat': [], 'hd_hold': False,
+                     'track': {'last': None, 'lo': [1e9] * 3, 'hi': [-1e9] * 3, 'step': 0.0, 'step_src': '', 'n': {}}}
             fresh = asyncio.Event()
             out_lock = asyncio.Lock()          # ein 200-%-Bild (Kopf + Stuecke) darf nicht von Viewport-Bildern unterbrochen werden
 
@@ -469,6 +470,15 @@ def view():
                     elif t in ('pose', 'hd'):
                         state['input'] = time.time(); state['hd_hold'] = False
                         if t == 'hd' and not state['live']: state['pending_hd'] = m; continue      # erst das normale Bild zeigen
+                        if t == 'pose':                                  # Kamera-Weg mitschreiben (zum Nachvollziehen von "ins Leere gefallen")
+                            try:
+                                xyz = (float(m['x']), float(m['y']), float(m['z'])); tr = state['track']
+                                if tr['last'] is not None:
+                                    st = sum((xyz[i] - tr['last'][i]) ** 2 for i in range(3)) ** 0.5
+                                    if st > tr['step']: tr['step'] = st; tr['step_src'] = m.get('s', '?')
+                                for i in range(3): tr['lo'][i] = min(tr['lo'][i], xyz[i]); tr['hi'][i] = max(tr['hi'][i], xyz[i])
+                                tr['last'] = xyz; tr['n'][m.get('s', '?')] = tr['n'].get(m.get('s', '?'), 0) + 1
+                            except Exception: pass
                         if t == 'pose' and not state['pose_t']: state['pose_t'] = state['input']
                         writer.write((json.dumps(m) + '\n').encode('utf-8')); await writer.drain()
                     elif t == 'stay': state['input'] = time.time()
@@ -508,7 +518,10 @@ def view():
             if reason != 'client':
                 await bye(reason, {'idle': 'Stopped after inactivity.', 'limit': 'Session time limit reached.', 'worker': 'Blender stopped.',
                                    'ffmpeg': 'The video capture stopped.'}.get(reason, 'Something went wrong.'))
-            lat = sorted(state['lat'])
+            lat = sorted(state['lat']); tr = state['track']
+            if tr['last'] is not None:
+                print('[view] camera path: poses %s (x = room tracking, g = phone turn, m = keys/touch) | x %.1f..%.1f  y %.1f..%.1f  z %.2f..%.2f | biggest step %.2f m (%s) | last %.1f %.1f %.2f' % (
+                    tr['n'], tr['lo'][0], tr['hi'][0], tr['lo'][1], tr['hi'][1], tr['lo'][2], tr['hi'][2], tr['step'], tr['step_src'], tr['last'][0], tr['last'][1], tr['last'][2]))
             print('[view] session end: %s after %ds, %d images sent of %d new on screen | input -> next image: n=%d median %.0f ms, p90 %.0f ms, max %.0f ms' % (
                 reason, time.time() - t_start, state['frames'], state['grabbed'], len(lat),
                 1000 * (lat[len(lat) // 2] if lat else 0), 1000 * (lat[int(len(lat) * 0.9)] if lat else 0), 1000 * (lat[-1] if lat else 0)))
