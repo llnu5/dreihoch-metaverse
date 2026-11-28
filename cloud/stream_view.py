@@ -23,9 +23,9 @@ VW, VH = (int(ARGS[4]), int(ARGS[5])) if len(ARGS) > 5 else (WIN_W, WIN_H)      
 SAMPLES = 256                 # so weit verfeinert sich das Standbild im Viewport
 MOVE_PIXEL = os.environ.get('DH_MOVE_PIXEL', '1')     # Viewport-Pixelgroesse in Bewegung ('1' = keine Vergroeberung, '2', '4')
 MOVE_HOLD = 0.25              # so lange nach der letzten Eingabe gilt der Blick noch als "in Bewegung"
-HD_WAIT = 1.2                 # Sekunden Stillstand, bevor das scharfe Standbild beginnt
+HD_WAIT = 2.0                 # Sekunden Stillstand, bevor das scharfe Standbild beginnt
 HD_SPP = {1: 192, 2: 128}     # Samples des Standbilds bei 100 % / 200 % (200 % = 4 Bildpunkte je Bildschirmpunkt)
-HD_PASS = 0.6                 # ein Durchgang dauert etwa so lange (danach wird wieder auf Eingaben geschaut)
+HD_PASS = 0.25                # ein Durchgang dauert etwa so lange (danach wird wieder auf Eingaben geschaut)
 HD_MAX_SIDE = 4096
 HD_MAX_PIXELS = 4000000       # groesser = jeder Durchgang blockiert Eingaben laenger (ein laufender Durchgang ist nicht abbrechbar)
 HD_OUT = os.path.join('/dev/shm' if os.path.isdir('/dev/shm') else '/tmp', 'dh_hd.jpg')
@@ -117,8 +117,12 @@ def hd_render(w, h, spp, seed):
     sc = S['scene']; r = sc.render
     r.resolution_x = w; r.resolution_y = h; r.resolution_percentage = 100
     sc.cycles.samples = int(spp); sc.cycles.seed = int(seed)
+    try: os.remove(HD_OUT)
+    except Exception: pass
     t = time.time()
-    bpy.ops.render.render('EXEC_DEFAULT', write_still=True)
+    res = bpy.ops.render.render('EXEC_DEFAULT', write_still=True)
+    if 'FINISHED' not in res or not os.path.exists(HD_OUT):
+        raise RuntimeError('still render gave no picture (%s after %.2fs)' % (sorted(res), time.time() - t))
     with open(HD_OUT, 'rb') as f: data = f.read()
     return data, time.time() - t
 
@@ -161,13 +165,18 @@ def hd_step(now):
         if size is None: S['hd_done'] = key; return
         w, h = size; total = HD_SPP[S['hd_q']]
         cost = S['hd_cost'] or 2.5e-8                                        # Sekunden je Sample und Bildpunkt (wird nachgemessen)
-        spp = max(6, min(64, int(HD_PASS / (cost * w * h))))
+        spp = max(4, min(64, int(HD_PASS / (cost * w * h))))
         n = int(math.ceil(total / float(spp))); spp = int(math.ceil(total / float(n)))
         pause_viewport(True)
         S['cam'].matrix_world = pose_matrix(S['pose'])
         job = S['hd_job'] = {'key': key, 'w': w, 'h': h, 'spp': spp, 'n': n, 'k': 0, 'ms': 0.0, 'total': total, 'q': S['hd_q']}
     job['k'] += 1
-    data, dt = hd_render(job['w'], job['h'], job['spp'], job['k'])
+    try:
+        data, dt = hd_render(job['w'], job['h'], job['spp'], job['k'])
+    except Exception as e:
+        print('[view] still failed:', str(e)[:200], flush=True)
+        S['hd_done'] = job['key']; S['hd_job'] = None; pause_viewport(False)      # fuer diese Blickrichtung nicht nochmal versuchen
+        return
     S['hd_cost'] = max(1e-10, dt - 0.08) / float(job['spp'] * job['w'] * job['h'])
     job['ms'] += dt; last = job['k'] >= job['n']
     send({'t': 'hdframe', 'n': len(data), 'w': job['w'], 'h': job['h'], 'spp': min(job['total'], job['k'] * job['spp']), 'acc': job['k'], 'of': job['n'],
@@ -240,7 +249,13 @@ def _step():
         except Exception: pass
         with bpy.context.temp_override(window=win, area=area, region=region):
             bpy.ops.screen.screen_full_area(use_hide_panels=True)           # nur der Viewport, ohne Leisten
-        S['phase'] = 1; return 0.4
+        try:
+            win2, area2, region2 = view(); sp = area2.spaces.active
+            sp.overlay.show_overlays = False; sp.show_gizmo = False
+            sp.clip_start = 90000.0; sp.clip_end = 90001.0                  # nichts zu sehen: leere Flaeche bis zum ersten gerenderten Bild
+            area2.tag_redraw()
+        except Exception as e: print('[view] blank:', e, flush=True)
+        S['phase'] = 1; return 0.6
     if ph == 1:
         sc = win.scene; space = area.spaces.active; rv = space.region_3d
         cam = sc.camera
