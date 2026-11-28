@@ -58,6 +58,7 @@
   const VP = !!window.STREAM_WS_VIEW && (/[?&]vp=1(&|$)/.test(QS) || (!!window.STREAM_VIEWPORT_DEFAULT && !/[?&]f12=1(&|$)/.test(QS)));
   let vseq = 0, vshown = 0, vtimes = [], vlast = 0, vfinal = false, sessA = 0, reTimer = null;
   let lastClose = '';
+  let xrHold = 0;                                      // bis zu diesem Zeitpunkt (performance.now) loest ein Formatwechsel keine Neuverbindung aus
   let hdMeta = null, hdParts = [], hdGot = 0;          // 200-%-Standbild, das gerade eintrifft (Kopf + Stuecke)
   const cv = document.getElementById('view');
   const gl = cv.getContext('webgl', { alpha: false, antialias: false, preserveDrawingBuffer: true });
@@ -86,8 +87,9 @@
     draw();
     sendScreen();
     // Viewport-Weg: der virtuelle Bildschirm hat das Format vom Verbindungsaufbau - aendert es sich deutlich, neu verbinden
-    if (VP && sessA && (state === 'live' || state === 'idle') && Math.abs(Math.log((cv.width / cv.height) / sessA)) > 0.12) {
-      clearTimeout(reTimer); reTimer = setTimeout(() => { if (Math.abs(Math.log((cv.width / cv.height) / sessA)) > 0.12) connect(); }, 700);
+    // (nicht im Raum-Modus: der schaltet auf Vollbild - das Bild wird dann nur etwas beschnitten, statt 20 s neu zu laden)
+    if (VP && sessA && performance.now() > xrHold && (state === 'live' || state === 'idle') && Math.abs(Math.log((cv.width / cv.height) / sessA)) > 0.12) {
+      clearTimeout(reTimer); reTimer = setTimeout(() => { if (performance.now() > xrHold && Math.abs(Math.log((cv.width / cv.height) / sessA)) > 0.12) connect(); }, 700);
     }
   }
   // Das Bild zeigt mehr, als der Bildschirm braucht (Ueberrand). Weicht die aktuelle Blickrichtung von der
@@ -318,6 +320,7 @@
   const POS_START = 0.05, POS_REST = 0.015;        // Meter: aus dem Stand erst ab 5 cm mitgehen; ruhend bei < 1,5 cm in 0,4 s
   async function xrStart() {
     if (!pose || xr) return;
+    xrHold = Infinity; clearTimeout(reTimer);            // der Wechsel ins Vollbild aendert das Format - nicht neu verbinden
     try {
       const session = await navigator.xr.requestSession('immersive-ar', { requiredFeatures: ['local'], optionalFeatures: ['dom-overlay'], domOverlay: { root: document.body } });
       const g2 = document.createElement('canvas').getContext('webgl', { xrCompatible: true });
@@ -326,12 +329,12 @@
       const ref = await session.requestReferenceSpace('local');
       if (G && G.active) { G.stop(); if (bar) bar.refresh(); }
       xr = { session, ref, g2, base: null, p0: null, yawOff: 0 };
-      session.addEventListener('end', () => { xr = null; if (xrBtn) xrBtn.style.background = ''; gMoving = false; gAnchor = null; requestAnimationFrame(tick); });
+      session.addEventListener('end', () => { xr = null; xrHold = performance.now() + 3000; clearTimeout(reTimer); if (xrBtn) xrBtn.style.background = ''; gMoving = false; gAnchor = null; requestAnimationFrame(tick); });
       if (xrBtn) xrBtn.style.background = '#0a84ff';
       stay(); session.requestAnimationFrame(xrFrame);
       if (bar) bar.say('Walk around - the camera follows your phone.');
     } catch (e) {
-      xr = null; if (bar) bar.say('Room tracking could not be started on this device.');
+      xr = null; xrHold = performance.now() + 3000; if (bar) bar.say('Room tracking could not be started on this device.');
     }
   }
   function xrFrame(t, frame) {
