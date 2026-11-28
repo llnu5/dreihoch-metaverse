@@ -421,6 +421,8 @@ def view():
                             if state['blank'] is None: state['blank'] = len(frame)
                             if len(frame) < state['blank'] * 1.6 and time.time() - state['ready_at'] < 45: continue
                             state['live'] = True; state['input'] = time.time()
+                            if state.get('pending_hd'):                  # 200 % war schon beim Laden eingeschaltet
+                                writer.write((json.dumps(state.pop('pending_hd')) + '\n').encode('utf-8'))
                             print('[view] first image %.1fs after ready, %.1fs after connect' % (time.time() - state['ready_at'], time.time() - t_start))
                         now = time.time(); state['grabbed'] += 1
                         if state['pose_t']:                              # Messung: Eingabe -> naechstes neues Bild auf dem Bildschirm
@@ -447,6 +449,7 @@ def view():
                     if t == 'ack': state['in_flight'] = max(0, state['in_flight'] - 1)
                     elif t in ('pose', 'hd'):
                         state['input'] = time.time(); state['hd_hold'] = False
+                        if t == 'hd' and not state['live']: state['pending_hd'] = m; continue      # erst das normale Bild zeigen
                         if t == 'pose' and not state['pose_t']: state['pose_t'] = state['input']
                         writer.write((json.dumps(m) + '\n').encode('utf-8')); await writer.drain()
                     elif t == 'stay': state['input'] = time.time()

@@ -173,7 +173,7 @@
   function sendPose() {
     if (!ws || ws.readyState !== 1 || !pose) return;
     ws.send(JSON.stringify({ t: 'pose', x: pose.x, y: pose.y, z: pose.z, yaw: pose.yaw, pitch: pose.pitch }));
-    dirty = false; sent = { yaw: pose.yaw, pitch: pose.pitch };
+    dirty = false; sent = { yaw: pose.yaw, pitch: pose.pitch, x: pose.x, y: pose.y, z: pose.z };
   }
   function touch() {            // Kamera wurde veraendert -> gedrosselt senden
     dirty = true;
@@ -210,6 +210,8 @@
         const old = frame && frame.img; frame = { img: acc, m: null }; draw();
         if (gl && old && old !== acc && old.close) old.close();
         const fin = m.level >= m.levels; vfinal = true; vlast = performance.now();
+        if (state === 'connecting') show('live');
+        chip.style.display = 'flex'; hdBtn.style.display = 'block';
         chip.classList.toggle('final', fin); chipT.textContent = fin ? 'Final image' : 'Refining';
         chipN.textContent = m.spp + ' spp · 200 %';
         return;
@@ -257,7 +259,7 @@
       let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
       if (m.t === 'status') { gotStatus = true; if (state === 'connecting') cP.textContent = m.msg; else if (m.hd != null) { chipT.textContent = m.msg; chipN.textContent = ''; if (m.hd === 0) { hd = false; hdBtn.classList.remove('on'); } } }
       else if (m.t === 'hdframe') { hdMeta = m; hdParts = []; hdGot = 0; }
-      else if (m.t === 'ready') { if (pose) sendPose(); else { pose = m.pose; sent = { yaw: pose.yaw, pitch: pose.pitch }; } sendHd(); }      // nach Reconnect an alter Stelle weiter
+      else if (m.t === 'ready') { if (pose) sendPose(); else { pose = m.pose; sent = { yaw: pose.yaw, pitch: pose.pitch, x: pose.x, y: pose.y, z: pose.z }; } sendHd(); }      // nach Reconnect an alter Stelle weiter
       else if (m.t === 'frame') meta = m;
       else if (m.t === 'idle') show('idle', 'Still there?', 'The cloud GPU shuts down to save costs.', m.left);
       else if (m.t === 'awake') show('live');
@@ -283,6 +285,7 @@
     else { pose.yaw += dYaw; pose.pitch = Math.max(-1.45, Math.min(1.45, pose.pitch - (e.clientY - py) * 0.0035)); lastManual = performance.now(); }
     px = e.clientX; py = e.clientY;
   });
+  addEventListener('contextmenu', (e) => e.preventDefault());       // rechte Maustaste = umsehen, kein Browser-Menue
   addEventListener('keydown', (e) => {
     stay();
     const d = /^(?:Digit|Numpad)([1-4])$/.exec(e.code); if (d) { speed = SPEEDS[+d[1] - 1]; return; }
@@ -294,7 +297,7 @@
   addEventListener('resize', fit);
 
   // ---- Handy: "Fenster in den Raum" (Lagesensor steuert den Blick) + Lauf-Knopf
-  const G = window.DHGyro; let baseYaw = 0, gyroAligned = false;
+  const G = window.DHGyro; let baseYaw = 0, gyroAligned = false, bar = null, xr = null, xrBtn = null;
   // Ab dieser Abweichung von der zuletzt angefragten Blickrichtung wird ein neues Bild verlangt. Darunter
   // verschiebt draw() das vorhandene Bild - haelt man das Handy einigermassen still, rechnet das Endbild durch.
   const GYRO_START = 0.035, GYRO_REST = 0.012; let gMoving = false, gAnchor = null;      // Handy, Viewport-Weg (siehe tick)
@@ -302,16 +305,67 @@
   const REQ_NONE = 0.004;       // ohne Ueberrand: praktisch sofort
   if (G && G.touchUI) {
     document.getElementById('hud').hidden = true;
-    G.mountBar({
-      onStart: () => { gyroAligned = false; stay(); },
+    bar = G.mountBar({
+      onStart: () => { gyroAligned = false; if (xr) xr.session.end(); stay(); },
       onRecenter: () => { G.align(baseYaw); stay(); },
       onWalk: (on) => { keys.KeyW = on; if (on) stay(); },
     });
   }
 
+  // ---- Handy im Raum bewegen: geht man mit dem Handy durch den echten Raum, geht die Kamera mit (1:1 in Metern) -
+  // so kann man um ein Objekt herumgehen. Braucht die Lage UND den Ort des Geraets; den liefert im Browser nur
+  // WebXR (Android/Chrome mit ARCore). iPhone/Safari bietet das nicht an - dort erscheint der Knopf nicht.
+  const POS_START = 0.05, POS_REST = 0.015;        // Meter: aus dem Stand erst ab 5 cm mitgehen; ruhend bei < 1,5 cm in 0,4 s
+  async function xrStart() {
+    if (!pose || xr) return;
+    try {
+      const session = await navigator.xr.requestSession('immersive-ar', { requiredFeatures: ['local'], optionalFeatures: ['dom-overlay'], domOverlay: { root: document.body } });
+      const g2 = document.createElement('canvas').getContext('webgl', { xrCompatible: true });
+      if (g2.makeXRCompatible) await g2.makeXRCompatible();
+      session.updateRenderState({ baseLayer: new XRWebGLLayer(session, g2) });
+      const ref = await session.requestReferenceSpace('local');
+      if (G && G.active) { G.stop(); if (bar) bar.refresh(); }
+      xr = { session, ref, g2, base: null, p0: null, yawOff: 0 };
+      session.addEventListener('end', () => { xr = null; if (xrBtn) xrBtn.style.background = ''; gMoving = false; gAnchor = null; requestAnimationFrame(tick); });
+      if (xrBtn) xrBtn.style.background = '#0a84ff';
+      stay(); session.requestAnimationFrame(xrFrame);
+      if (bar) bar.say('Walk around - the camera follows your phone.');
+    } catch (e) {
+      xr = null; if (bar) bar.say('Room tracking could not be started on this device.');
+    }
+  }
+  function xrFrame(t, frame) {
+    if (!xr) return;
+    xr.session.requestAnimationFrame(xrFrame);
+    const g2 = xr.g2; g2.bindFramebuffer(g2.FRAMEBUFFER, xr.session.renderState.baseLayer.framebuffer);
+    g2.clearColor(0, 0, 0, 0); g2.clear(g2.COLOR_BUFFER_BIT);              // das Kamerabild bleibt hinter der Seite verborgen
+    const vp = frame.getViewerPose(xr.ref);
+    if (vp && pose) {
+      const p = vp.transform.position, q = vp.transform.orientation;
+      const fx = -2 * (q.x * q.z + q.w * q.y), fy = -2 * (q.y * q.z - q.w * q.x), fz = -(1 - 2 * (q.x * q.x + q.y * q.y));   // Blickrichtung des Geraets
+      const yawX = Math.atan2(-fz, fx), pitch = Math.asin(Math.max(-1, Math.min(1, fy)));
+      if (!xr.base) { xr.base = { x: pose.x, y: pose.y, z: pose.z }; xr.p0 = [p.x, p.y, p.z]; xr.yawOff = pose.yaw - yawX; }      // Raum stabilisieren
+      const dx = p.x - xr.p0[0], dy = -(p.z - xr.p0[2]), dz = p.y - xr.p0[1], c = Math.cos(xr.yawOff), sn = Math.sin(xr.yawOff);
+      pose.x = xr.base.x + c * dx - sn * dy; pose.y = xr.base.y + sn * dx + c * dy; pose.z = xr.base.z + dz;
+      pose.yaw = yawX + xr.yawOff; pose.pitch = Math.max(-1.45, Math.min(1.45, pitch));
+    }
+    tick(t, true);
+  }
+  if (bar && navigator.xr && navigator.xr.isSessionSupported) {
+    navigator.xr.isSessionSupported('immersive-ar').then((ok) => {
+      if (!ok) return;
+      xrBtn = document.createElement('button'); xrBtn.type = 'button'; xrBtn.setAttribute('aria-label', 'Move through the room with your phone');
+      xrBtn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 4v10l-7 4-7-4V7z"/><path d="M5 7l7 4 7-4M12 11v10"/></svg>';
+      xrBtn.style.cssText = 'padding:0;width:46px;justify-content:center';
+      xrBtn.addEventListener('click', () => { if (xr) xr.session.end(); else xrStart(); });
+      bar.el.insertBefore(xrBtn, bar.el.querySelector('.dh-walk'));
+    }).catch(() => {});
+  }
+
   let tPrev = performance.now();
-  function tick(t) {
-    const dt = Math.min(0.1, (t - tPrev) / 1000); tPrev = t;
+  function tick(t, viaXr) {
+    if (xr && !viaXr) return;                       // der Raum-Modus hat seinen eigenen Takt (xrFrame)
+    const dt = Math.min(0.1, Math.max(0, (t - tPrev) / 1000)); tPrev = t;
     if (pose && G && G.active && (state === 'live' || state === 'idle')) {
       if (!gyroAligned) { baseYaw = pose.yaw; G.align(baseYaw); gyroAligned = true; }      // Raum stabilisieren: Handy-Richtung = aktuelle Blickrichtung
       const g = G.get();
@@ -321,18 +375,20 @@
       let dy = pose.yaw - sent.yaw; dy = Math.atan2(Math.sin(dy), Math.cos(dy));
       const dev = Math.max(Math.abs(dy) * Math.cos(pose.pitch), Math.abs(pose.pitch - sent.pitch));
       const gyro = !!(G && G.active), wide = !!(frame && frame.m && frame.m.oth);
-      if (VP && gyro) {
-        // Handy in der Hand zittert. Damit das Standbild fertig rechnen kann: aus dem Stand erst ab ~2 Grad losdrehen,
-        // in Bewegung fein folgen, und wieder "Stand", sobald sich der Blick 0,4 s lang um weniger als ~0,7 Grad veraendert hat.
+      const dpos = Math.hypot(pose.x - sent.x, pose.y - sent.y, pose.z - sent.z);
+      if ((VP && gyro) || xr) {
+        // Handy in der Hand zittert. Damit das Standbild fertig rechnen kann: aus dem Stand erst ab ~2 Grad (bzw. 5 cm) folgen,
+        // in Bewegung fein folgen, und wieder "Stand", sobald sich 0,4 s lang kaum etwas getan hat (< ~0,7 Grad und < 1,5 cm).
         if (!gAnchor || t - gAnchor.t > 400) {
           if (gAnchor) {
             let ay = pose.yaw - gAnchor.yaw; ay = Math.atan2(Math.sin(ay), Math.cos(ay));
-            if (Math.max(Math.abs(ay) * Math.cos(pose.pitch), Math.abs(pose.pitch - gAnchor.pitch)) < GYRO_REST) gMoving = false;
+            const ang = Math.max(Math.abs(ay) * Math.cos(pose.pitch), Math.abs(pose.pitch - gAnchor.pitch));
+            if (ang < GYRO_REST && Math.hypot(pose.x - gAnchor.x, pose.y - gAnchor.y, pose.z - gAnchor.z) < POS_REST) gMoving = false;
           }
-          gAnchor = { yaw: pose.yaw, pitch: pose.pitch, t };
+          gAnchor = { yaw: pose.yaw, pitch: pose.pitch, x: pose.x, y: pose.y, z: pose.z, t };
         }
-        if (!gMoving && dev > GYRO_START) gMoving = true;
-        if (gMoving && dev > 0.003) touch();
+        if (!gMoving && (dev > GYRO_START || dpos > POS_START)) gMoving = true;
+        if (gMoving && (dev > 0.003 || dpos > 0.004)) touch();
       }
       else if (VP) { if (dev > 0.0004) touch(); }                    // Viewport-Weg mit Maus/Tasten: jede Aenderung sofort
       else if (dev > (wide ? REQ_WIDE : REQ_NONE)) touch();
@@ -342,14 +398,17 @@
       const f = (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0), r = (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0), u = (keys.KeyE ? 1 : 0) - (keys.KeyQ ? 1 : 0);
       if (f || r || u) {
         const s = speed * (keys.ShiftLeft || keys.ShiftRight ? 2.5 : 1) * dt, cy = Math.cos(pose.yaw), sy = Math.sin(pose.yaw);
-        pose.x += (cy * f + sy * r) * s; pose.y += (sy * f - cy * r) * s; pose.z += u * s; touch();
+        const mx = (cy * f + sy * r) * s, my = (sy * f - cy * r) * s, mz = u * s;
+        pose.x += mx; pose.y += my; pose.z += mz;
+        if (xr && xr.base) { xr.base.x += mx; xr.base.y += my; xr.base.z += mz; }
+        touch();
       }
     }
     if (pose && frame && !VP && (pose.yaw !== drawnYaw || pose.pitch !== drawnPitch)) draw();
     if (VP && !vfinal && state === 'live' && vlast && t - vlast > 1200) {                  // seit >1 s kein neues Bild: das Standbild ist fertig
       vfinal = true; chip.classList.add('final'); chipT.textContent = 'Final image'; chipN.textContent = '';
     }
-    requestAnimationFrame(tick);
+    if (!viaXr) requestAnimationFrame(tick);
   }
 
   // Projektname anzeigen (rein kosmetisch)
