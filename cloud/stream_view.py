@@ -19,13 +19,17 @@ from mathutils import Matrix, Vector
 
 ARGS = sys.argv[sys.argv.index('--') + 1:]
 PORT, BLEND, WIN_W, WIN_H = int(ARGS[0]), ARGS[1], int(ARGS[2]), int(ARGS[3])
-VW, VH = (int(ARGS[4]), int(ARGS[5])) if len(ARGS) > 5 else (WIN_W, WIN_H)      # abgefilmter Ausschnitt = Bild des Besuchers
-SAMPLES = 256                 # so weit verfeinert sich das Standbild im Viewport
+VW, VH = (int(ARGS[4]), int(ARGS[5])) if len(ARGS) > 5 else (WIN_W, WIN_H)      # Format des Besuchers (nur das Seitenverhaeltnis zaehlt)
+MARGIN = float(ARGS[6]) if len(ARGS) > 6 else 0.0     # Ueberrand (rad) rund um das Bild des Besuchers: Spielraum, in dem der Browser
+                                                      # kleine Drehungen selbst ausgleicht, ohne dass neu gerendert wird
+SAMPLES = 1024                # so weit verfeinert sich das Bild im Viewport
 MOVE_PIXEL = os.environ.get('DH_MOVE_PIXEL', '1')     # Viewport-Pixelgroesse in Bewegung ('1' = keine Vergroeberung, '2', '4')
 MOVE_HOLD = 0.25              # so lange nach der letzten Eingabe gilt der Blick noch als "in Bewegung"
 HD_WAIT = 2.0                 # Sekunden Stillstand, bevor das scharfe Standbild beginnt
-HD_SPP = {1: 192, 2: 128}     # Samples des Standbilds bei 100 % / 200 % (200 % = 4 Bildpunkte je Bildschirmpunkt)
-HD_PASS = 0.25                # ein Durchgang dauert etwa so lange (danach wird wieder auf Eingaben geschaut)
+HD_SPP = {1: 1024, 2: 512}    # Samples des Standbilds bei 100 % / 200 % (200 % = 4 Bildpunkte je Bildschirmpunkt)
+HD_PASS = 0.25                # die ersten Durchgaenge dauern etwa so lange (danach wird wieder auf Eingaben geschaut) ...
+HD_FAST_PASSES = 8            # ... nach so vielen werden sie laenger (weniger Bilder zu uebertragen):
+HD_PASS_LATE = 0.6                           # ein Durchgang dauert etwa so lange (danach wird wieder auf Eingaben geschaut)
 HD_MAX_SIDE = 4096
 HD_MAX_PIXELS = 4000000       # groesser = jeder Durchgang blockiert Eingaben laenger (ein laufender Durchgang ist nicht abbrechbar)
 HD_OUT = os.path.join('/dev/shm' if os.path.isdir('/dev/shm') else '/tmp', 'dh_hd.jpg')
@@ -130,11 +134,14 @@ def set_pixel(ps):
 
 # ---------------------------------------------------------------------------------------- 200-%-Standbild
 def hd_size():
-    """Groesse des Standbilds: Hoehe des Besucher-Fensters mal 1 (100 %) oder 2 (200 %), gedeckelt."""
-    k = S['hd_q'] * S['hd_h'] / float(VH)
-    k = min(k, HD_MAX_SIDE / float(VW), HD_MAX_SIDE / float(VH), math.sqrt(HD_MAX_PIXELS / float(VW * VH)))
+    """Groesse des Standbilds (samt Ueberrand): der sichtbare Teil soll so viele Zeilen haben wie das Fenster des Besuchers
+    mal 1 (100 %) oder 2 (200 %), gedeckelt."""
+    cw, ch = S['cw'], S['ch']
+    inner = ch * S['tv'] / S['otv']                           # Zeilen des sichtbaren Teils im Viewport-Bild
+    k = S['hd_q'] * S['hd_h'] / float(inner)
+    k = min(k, HD_MAX_SIDE / float(cw), HD_MAX_SIDE / float(ch), math.sqrt(HD_MAX_PIXELS / float(cw * ch)))
     if k < 1.1: return None                                  # der Viewport ist schon so scharf wie der Bildschirm
-    return int(round(VW * k / 2.0)) * 2, int(round(VH * k / 2.0)) * 2
+    return int(round(cw * k / 2.0)) * 2, int(round(ch * k / 2.0)) * 2
 
 
 def hd_render(w, h, spp, seed):
@@ -156,7 +163,7 @@ def hd_setup():
     sc = S['scene']; r = sc.render; c = sc.cycles
     r.use_persistent_data = True; r.use_compositing = False; r.use_sequencer = False; r.use_border = False; r.film_transparent = False
     r.use_file_extension = False; r.filepath = HD_OUT
-    r.image_settings.file_format = 'JPEG'; r.image_settings.quality = 90; r.image_settings.color_mode = 'RGB'
+    r.image_settings.file_format = 'JPEG'; r.image_settings.quality = 88; r.image_settings.color_mode = 'RGB'
     c.use_adaptive_sampling = False; c.use_denoising = True
     for k, v in (('denoiser', 'OPENIMAGEDENOISE'), ('denoising_use_gpu', True), ('denoising_prefilter', 'FAST')):
         try: setattr(c, k, v)
@@ -180,34 +187,37 @@ def hd_warm():
 
 
 def hd_step(now):
-    """Hoechstens EIN Durchgang je Aufruf, damit dazwischen Eingaben gelesen werden."""
+    """Hoechstens EIN Durchgang je Aufruf, damit dazwischen Eingaben gelesen werden. Die Durchgaenge haben
+    unterschiedlich viele Samples ('wt'); der Browser mittelt sie entsprechend gewichtet."""
     job = S['hd_job']
     if job is None:
         key = json.dumps(S['pose'], sort_keys=True)
         if S['hd_done'] == key or now - S['last_pose_t'] < HD_WAIT: return
         size = hd_size()
-        if size is None: S['hd_done'] = key; return
-        w, h = size; total = HD_SPP[S['hd_q']]
-        cost = S['hd_cost'] or 2.5e-8                                        # Sekunden je Sample und Bildpunkt (wird nachgemessen)
-        spp = max(4, min(64, int(HD_PASS / (cost * w * h))))
-        n = int(math.ceil(total / float(spp))); spp = int(math.ceil(total / float(n)))
+        if size is None:                                     # der Viewport ist schon scharf genug: dem Browser sagen, dass nichts mehr kommt
+            S['hd_done'] = key; send({'t': 'hdnone', 'pq': S.get('pose_q', 0)}); return
         pause_viewport(True)
         S['cam'].matrix_world = pose_matrix(S['pose'])
-        job = S['hd_job'] = {'key': key, 'w': w, 'h': h, 'spp': spp, 'n': n, 'k': 0, 'ms': 0.0, 'total': total, 'q': S['hd_q']}
+        job = S['hd_job'] = {'key': key, 'w': size[0], 'h': size[1], 'k': 0, 'ms': 0.0, 'total': HD_SPP[S['hd_q']], 'q': S['hd_q'], 'done': 0, 'pq': S.get('pose_q', 0),
+                             'yaw': S['pose']['yaw'], 'pitch': S['pose']['pitch']}
     job['k'] += 1
+    cost = S['hd_cost'] or 2.5e-8                                            # Sekunden je Sample und Bildpunkt (wird nachgemessen)
+    budget = HD_PASS if job['k'] <= HD_FAST_PASSES else HD_PASS_LATE
+    spp = max(4, min(256, int(budget / (cost * job['w'] * job['h']))))
+    spp = max(1, min(spp, job['total'] - job['done']))
     try:
-        data, dt = hd_render(job['w'], job['h'], job['spp'], job['k'])
+        data, dt = hd_render(job['w'], job['h'], spp, job['k'])
     except Exception as e:
         print('[view] still failed:', str(e)[:200], flush=True)
         S['hd_done'] = job['key']; S['hd_job'] = None; pause_viewport(False)      # fuer diese Blickrichtung nicht nochmal versuchen
         return
-    S['hd_cost'] = max(1e-10, dt - 0.08) / float(job['spp'] * job['w'] * job['h'])
-    job['ms'] += dt; last = job['k'] >= job['n']
-    send({'t': 'hdframe', 'n': len(data), 'w': job['w'], 'h': job['h'], 'spp': min(job['total'], job['k'] * job['spp']), 'acc': job['k'], 'of': job['n'],
-          'level': 2 if last else 1, 'levels': 2, 'ms': int(job['ms'] * 1000), 'q': job['q']}, data)
+    S['hd_cost'] = max(1e-10, dt - 0.08) / float(spp * job['w'] * job['h'])
+    job['ms'] += dt; job['done'] += spp; last = job['done'] >= job['total']
+    send({'t': 'hdframe', 'n': len(data), 'w': job['w'], 'h': job['h'], 'spp': job['done'], 'total': job['total'], 'wt': spp, 'acc': job['k'],
+          'level': 2 if last else 1, 'levels': 2, 'ms': int(job['ms'] * 1000), 'q': job['q'], 'yaw': job['yaw'], 'pitch': job['pitch'], 'pq': job['pq']}, data)
     if last:
         S['hd_done'] = job['key']; S['hd_job'] = None
-        print('[view] still %dx%d (%d00%%), %d passes of %d spp, %.1fs' % (job['w'], job['h'], job['q'], job['n'], job['spp'], job['ms']), flush=True)
+        print('[view] still %dx%d (%d00%%), %d spp in %d passes, %.1fs' % (job['w'], job['h'], job['q'], job['total'], job['k'], job['ms']), flush=True)
 
 
 # ---------------------------------------------------------------------------------------- Hauptschleife
@@ -218,13 +228,13 @@ def pump():
         for m in poll():
             t = m.get('t')
             if t == 'quit': quit_blender(); return None
-            if t == 'pose': latest = {k: float(m[k]) for k in ('x', 'y', 'z', 'yaw', 'pitch')}
+            if t == 'pose': latest = {k: float(m[k]) for k in ('x', 'y', 'z', 'yaw', 'pitch')}; S['pose_q_in'] = int(m.get('q') or 0)
             elif t == 'hd':
                 S['hd'] = True; S['hd_q'] = 2 if m.get('on') else 1; S['hd_h'] = int(max(240, min(4096, float(m.get('h') or VH))))
                 S['hd_job'] = None; S['hd_done'] = None; pause_viewport(False)
                 S['last_pose_t'] = now - 0.5
         if latest is not None and S['rv'] is not None:
-            S['pose'] = latest; S['last_pose_t'] = now; S['hd_job'] = None
+            S['pose'] = latest; S['pose_q'] = S.get('pose_q_in', 0); S['last_pose_t'] = now; S['hd_job'] = None
             pause_viewport(False)
             set_pixel(MOVE_PIXEL)
             S['rv'].view_matrix = pose_matrix(latest).inverted()
@@ -296,12 +306,19 @@ def _step():
             else: tv = d.sensor_width / (2.0 * d.lens); th = tv * a
             clip = (d.clip_start, d.clip_end)
         space.clip_start, space.clip_end = clip
+        # Abgefilmt wird die Fenstermitte: das Bild des Besuchers (th, tv) plus Ueberrand (oth, otv).
+        oth = math.tan(min(1.4, math.atan(th) + MARGIN)); otv = math.tan(min(1.4, math.atan(tv) + MARGIN))
+        scale = min(region.width / (2.0 * oth), region.height / (2.0 * otv))           # Bildpunkte je Tangens-Einheit
+        cw = max(64, int(oth * scale) * 2); ch = max(64, int(otv * scale) * 2)
+        oth = cw / (2.0 * scale); otv = ch / (2.0 * scale)
+        S.update(th=th, tv=tv, oth=oth, otv=otv, cw=cw, ch=ch)
+        cap = [int((region.width - cw) / 4) * 2, int((region.height - ch) / 4) * 2, cw, ch]
         # Der Viewport fuellt das ganze Fenster und rechnet mit doppelter Sensorbreite (Zoom 2): der halbe Tangens seiner
-        # laengeren Kante ist 36 / lens. Gleicher Massstab wie im Ausschnitt: (VW / 2) Bildpunkte entsprechen th.
-        space.lens = max(1.0, min(250.0, 36.0 * VW / (th * max(region.width, region.height))))
+        # laengeren Kante ist 36 / lens.
+        space.lens = max(1.0, min(250.0, 72.0 * scale / max(region.width, region.height)))
         # eigene Kamera mit demselben Bildwinkel fuer das 200-%-Standbild (die Szenen-Kamera bleibt unangetastet)
         cd = bpy.data.cameras.new('DH_STREAM')
-        cd.sensor_fit = 'AUTO'; cd.sensor_width = 36.0; cd.lens = 18.0 / max(th, tv); cd.clip_start, cd.clip_end = clip      # Bildwinkel des Ausschnitts
+        cd.sensor_fit = 'AUTO'; cd.sensor_width = 36.0; cd.lens = 18.0 / max(oth, otv); cd.clip_start, cd.clip_end = clip      # Bildwinkel des abgefilmten Ausschnitts
         hc = bpy.data.objects.new('DH_STREAM_CAM', cd); sc.collection.objects.link(hc); hc.matrix_world = base
         sc.camera = hc; S['cam'] = hc
         rv.view_perspective = 'PERSP'; rv.view_matrix = base.inverted()
@@ -319,8 +336,9 @@ def _step():
         try: bounds = scene_bounds(sc, (pose['x'], pose['y'], pose['z']))
         except Exception as e: bounds = None; print('[view] bounds:', e, flush=True)
         print('[view] bounds', bounds, flush=True)
-        send({'t': 'ready', 'pose': pose, 'gpu': S.get('gpu'), 'mode': 'viewport', 'w': VW, 'h': VH, 'bounds': bounds})
-        print('[view] viewport %dx%d rendered, lens %.1f, %s, move pixel %s' % (region.width, region.height, space.lens, S.get('gpu'), MOVE_PIXEL), flush=True)
+        send({'t': 'ready', 'pose': pose, 'gpu': S.get('gpu'), 'mode': 'viewport', 'w': cw, 'h': ch, 'bounds': bounds, 'cap': cap,
+              'th': round(th, 5), 'tv': round(tv, 5), 'oth': round(oth, 5), 'otv': round(otv, 5)})
+        print('[view] viewport %dx%d rendered, picture %dx%d incl. %.1f deg margin, lens %.1f, %s' % (region.width, region.height, cw, ch, math.degrees(MARGIN), space.lens, S.get('gpu')), flush=True)
         bpy.app.timers.register(pump, first_interval=0.05, persistent=True)
         return None
     return None

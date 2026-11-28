@@ -20,15 +20,24 @@
   #card button.ghost { background:rgba(120,120,128,.32); margin-top:8px; }
   .spin { width:26px; height:26px; margin:0 auto 14px; border-radius:50%; border:3px solid rgba(255,255,255,.16); border-top-color:var(--blue); animation:sp 0.9s linear infinite; }
   @keyframes sp { to { transform:rotate(360deg); } }
-  #chip { position:fixed; right:16px; top:16px; padding:7px 13px; border-radius:99px; font-size:12.5px; font-weight:600; display:none; align-items:center; gap:8px; z-index:4; }
-  #chip .dot { width:8px; height:8px; border-radius:50%; background:var(--orange); }
-  #chip.final .dot { background:var(--green); }
-  #chip b { color:var(--label2); font-weight:600; font-variant-numeric:tabular-nums; }
-  #title { position:fixed; left:16px; top:16px; padding:7px 13px; border-radius:99px; font-size:12.5px; font-weight:600; z-index:4; max-width:50vw; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  /* Statusanzeige: orange = in Bewegung (Vorschau), blau = stillhalten, das Bild wird schaerfer (mit Fortschritt), gruen = fertig */
+  #chip { position:fixed; left:50%; top:14px; transform:translateX(-50%); box-sizing:border-box; min-width:250px; max-width:min(92vw, 440px); padding:10px 16px 12px; border-radius:16px;
+    font-size:14.5px; font-weight:650; display:none; align-items:center; gap:10px; z-index:4; overflow:hidden; white-space:nowrap;
+    background:rgba(84,50,4,.82); border-color:rgba(255,159,10,.6); transition:background .25s, border-color .25s; }
+  #chip .dot { width:11px; height:11px; border-radius:50%; background:var(--orange); flex:none; animation:pulse .9s ease-in-out infinite; }
+  #chip b { margin-left:auto; padding-left:8px; color:rgba(255,255,255,.78); font-weight:600; font-variant-numeric:tabular-nums; font-size:13px; }
+  #chip i { position:absolute; left:0; bottom:0; height:4px; width:0%; background:var(--blue); transition:width .35s ease-out; }
+  #chip.refining { background:rgba(6,44,92,.84); border-color:rgba(10,132,255,.65); }
+  #chip.refining .dot { background:var(--blue); }
+  #chip.final { background:rgba(8,64,28,.84); border-color:rgba(48,209,88,.65); }
+  #chip.final .dot { background:var(--green); animation:none; }
+  #chip.final i { background:var(--green); width:100% !important; }
+  @keyframes pulse { 50% { opacity:.3; transform:scale(.8); } }
+  #title { position:fixed; left:16px; top:16px; padding:7px 13px; border-radius:99px; font-size:12.5px; font-weight:600; z-index:4; max-width:calc(50vw - 240px); min-width:60px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   #hud { position:fixed; left:16px; bottom:16px; padding:11px 14px; border-radius:16px; font-size:12px; color:var(--label2); line-height:1.7; z-index:4; }
   #hud kbd { display:inline-block; min-width:16px; padding:1px 5px; border-radius:5px; background:rgba(120,120,128,.36); color:#fff; font:600 11px var(--font); text-align:center; }
-  @media (max-width: 520px) { #chip b { display:none; } #hd { top:54px; } #title { max-width: calc(100vw - 170px); } }
-  #hd { position:fixed; right:16px; top:58px; height:32px; padding:0 13px; border-radius:99px; font:600 12.5px var(--font); color:var(--label2); cursor:pointer; z-index:4; display:none; }
+  @media (max-width: 900px) { #chip { top:58px; } #title { max-width: calc(100vw - 130px); } }
+  #hd { position:fixed; right:16px; top:16px; height:32px; padding:0 13px; border-radius:99px; font:600 12.5px var(--font); color:var(--label2); cursor:pointer; z-index:4; display:none; }
   #hd.on { background:var(--blue); border-color:var(--blue); color:#fff; }
   #ver { position:fixed; right:8px; bottom:calc(5px + env(safe-area-inset-bottom,0px)); z-index:6; font:500 10px var(--font); color:rgba(255,255,255,.5); text-shadow:0 1px 2px rgba(0,0,0,.8); pointer-events:none; letter-spacing:.2px; }
   [hidden] { display:none !important; }
@@ -37,9 +46,9 @@
 <body>
 <canvas id="view"></canvas>
 <!-- Versionsnummer: bei JEDER Aenderung an der Seite hochzaehlen (auch PAGE_VERSION unten) -->
-<div id="ver">v55</div>
+<div id="ver">v57</div>
 <div id="title" class="glass">Live from Blender</div>
-<div id="chip" class="glass"><span class="dot"></span><span id="chip-t">Moving</span><b id="chip-n"></b></div>
+<div id="chip" class="glass"><span class="dot"></span><span id="chip-t">Moving</span><b id="chip-n"></b><i id="chip-bar"></i></div>
 <button id="hd" class="glass" type="button" title="Render the still image at double resolution (sharper, takes longer)">200 %</button>
 <div id="hud" class="glass"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> move &nbsp; <kbd>Q</kbd><kbd>E</kbd> down / up<br>Drag = look around &nbsp; <kbd>1</kbd>–<kbd>4</kbd> speed &nbsp; <kbd>R</kbd> reset</div>
 <div id="card" class="glass">
@@ -51,17 +60,27 @@
 </div>
 
 <script src="./config.js?v=4"></script>
-<script src="./gyro.js?v=55"></script>
+<script src="./gyro.js?v=57"></script>
 <script>
 (() => {
   const pid = new URLSearchParams(location.search).get('p');
   const WS = window.STREAM_WS;
-  const PAGE_VERSION = '55';                 // sichtbar unten rechts; die Cloud meldet ihre eigene Nummer dazu
+  const PAGE_VERSION = '57';                 // sichtbar unten rechts; die Cloud meldet ihre eigene Nummer dazu
   // Zwei Wege: VP = Blender-Viewport wird abgefilmt (schnell, wie lokal); sonst ein Rendervorgang je Bild mit Ueberrand.
   const QS = location.search;
   const VP = !!window.STREAM_WS_VIEW && (/[?&]vp=1(&|$)/.test(QS) || (!!window.STREAM_VIEWPORT_DEFAULT && !/[?&]f12=1(&|$)/.test(QS)));
   let vseq = 0, vshown = 0, vtimes = [], vlast = 0, vfinal = false, sessA = 0, reTimer = null;
   let lastClose = '';
+  let vview = null, pseq = 0, vq = 0, lastSendT = 0; const phist = new Map();     // Bildwinkel der Sitzung; gesendete Kamera-Lagen nach Nummer
+  let hdPct = 0, hdFin = false, hdSpp = 0, hdQ = 1, hdSeenT = 0, hdNone = false, stKind = '', stText = '';
+  // Statusanzeige oben: 'moving' (orange) | 'refining' (blau, mit Fortschritt) | 'final' (gruen)
+  function setStatus(kind, main, sub, pct) {
+    const key = kind + '|' + main + '|' + sub + '|' + Math.round(pct || 0);
+    if (key === stText) return; stText = key;
+    if (kind !== stKind) { stKind = kind; chip.classList.remove('refining', 'final'); if (kind !== 'moving') chip.classList.add(kind); }
+    chipT.textContent = main; chipN.textContent = sub || '';
+    document.getElementById('chip-bar').style.width = (kind === 'moving' ? 0 : Math.max(0, Math.min(100, pct || 0))) + '%';
+  }
   let bounds = null, home = null;                      // erlaubter Bereich der Kamera (von Blender gemeldet) und Startansicht
   let xrHold = 0;                                      // bis zu diesem Zeitpunkt (performance.now) loest ein Formatwechsel keine Neuverbindung aus
   let hdMeta = null, hdParts = [], hdGot = 0;          // 200-%-Standbild, das gerade eintrifft (Kopf + Stuecke)
@@ -135,7 +154,10 @@
     let ith, itv, vth, vtv; const M = [1, 0, 0, 0, 1, 0, 0, 0, 1];
     if (m && m.oth && pose && typeof m.yaw === 'number') {
       ith = m.oth; itv = m.otv; vth = m.th; vtv = m.tv;
-      const C = basis(pose.yaw, pose.pitch), B = basis(m.yaw, m.pitch);
+      // Abweichung vom Bild hoechstens so gross wie sein Ueberrand: lieber haengt der Blick kurz nach, als dass man ins Leere schaut
+      const mh = (Math.atan(m.oth) - Math.atan(m.th)) / Math.max(0.3, Math.cos(m.pitch)), mv = Math.atan(m.otv) - Math.atan(m.tv);
+      let dyw = pose.yaw - m.yaw; dyw = Math.atan2(Math.sin(dyw), Math.cos(dyw));
+      const C = basis(m.yaw + Math.max(-mh, Math.min(mh, dyw)), m.pitch + Math.max(-mv, Math.min(mv, pose.pitch - m.pitch))), B = basis(m.yaw, m.pitch);
       for (let j = 0; j < 3; j++) for (let i = 0; i < 3; i++) M[j * 3 + i] = B[i][0] * C[j][0] + B[i][1] * C[j][1] + B[i][2] * C[j][2];
     } else { ith = img.width / img.height; itv = 1; vth = ith; vtv = 1; }     // Bild ohne Ueberrand: einfach bildfuellend
     const S = Math.max(cv.width / (2 * vth), cv.height / (2 * vtv));           // Pixel je Tangens-Einheit
@@ -165,6 +187,26 @@
     ctx.drawImage(img, -w / 2, -h / 2, w, h);
     ctx.setTransform(1, 0, 0, 1, 0, 0);
   }
+  // Durchgaenge eines Standbilds mitteln. In 8 Bit (Canvas-Ueberblendung) gehen spaete Durchgaenge im Rundungsfehler unter -
+  // deshalb in Gleitkomma sammeln, gewichtet nach der Zahl der Samples je Durchgang.
+  let accF = null, accW = 0, accTmp = null;
+  function accumulate(bmp, wt, reset) {
+    const w = bmp.width, h = bmp.height;
+    if (reset || !acc || !accF || acc.width !== w || acc.height !== h) {
+      acc = acc || document.createElement('canvas'); acc.width = w; acc.height = h; accCtx = acc.getContext('2d');
+      accF = new Float32Array(w * h * 3); accW = 0;
+    }
+    accTmp = accTmp || document.createElement('canvas');
+    if (accTmp.width !== w || accTmp.height !== h) { accTmp.width = w; accTmp.height = h; }
+    const tc = accTmp.getContext('2d', { willReadFrequently: true }); tc.drawImage(bmp, 0, 0);
+    const im = tc.getImageData(0, 0, w, h), d = im.data, F = accF;
+    accW += wt; const inv = 1 / accW;
+    for (let i = 0, j = 0; i < d.length; i += 4, j += 3) {
+      d[i] = (F[j] += d[i] * wt) * inv; d[i + 1] = (F[j + 1] += d[i + 1] * wt) * inv; d[i + 2] = (F[j + 2] += d[i + 2] * wt) * inv;
+    }
+    accCtx.putImageData(im, 0, 0);
+    return acc;
+  }
   // Bildschirm an Blender melden: Seitenverhaeltnis, Hoehe in Pixeln (= 100 %) und ob im Stand 200 % gewuenscht sind
   let hd = false; try { hd = localStorage.getItem('dh_stream_hd') === '1'; } catch (e) {}
   const hdBtn = document.getElementById('hd'); hdBtn.classList.toggle('on', hd);
@@ -179,8 +221,10 @@
   });
   function sendPose() {
     if (!ws || ws.readyState !== 1 || !pose) return;
-    ws.send(JSON.stringify({ t: 'pose', x: pose.x, y: pose.y, z: pose.z, yaw: pose.yaw, pitch: pose.pitch, s: xr ? 'x' : (G && G.active ? 'g' : 'm') }));
+    pseq++; phist.set(pseq, { yaw: pose.yaw, pitch: pose.pitch }); if (phist.size > 240) phist.delete(pseq - 240);
+    ws.send(JSON.stringify({ t: 'pose', x: pose.x, y: pose.y, z: pose.z, yaw: pose.yaw, pitch: pose.pitch, q: pseq, s: xr ? 'x' : (G && G.active ? 'g' : 'm') }));
     dirty = false; sent = { yaw: pose.yaw, pitch: pose.pitch, x: pose.x, y: pose.y, z: pose.z };
+    lastSendT = performance.now(); hdPct = 0; hdFin = false; hdSeenT = 0; hdNone = false;
   }
   function touch() {            // Kamera wurde veraendert -> gedrosselt senden
     dirty = true;
@@ -208,34 +252,32 @@
         const m = hdMeta; hdParts.push(ev.data); hdGot += ev.data.size;
         if (hdGot < m.n) return;
         const blob = new Blob(hdParts, { type: 'image/jpeg' }); hdMeta = null; hdParts = []; hdGot = 0;
+        if (m.pq != null && m.pq !== pseq) return;                 // Standbild einer aelteren Kamera-Lage: nicht mehr zeigen
         let bmp = null; try { bmp = await createImageBitmap(blob); } catch (e) { return; }
-        if (m.acc === 1 || !acc || acc.width !== bmp.width || acc.height !== bmp.height) {
-          acc = acc || document.createElement('canvas'); acc.width = bmp.width; acc.height = bmp.height;
-          accCtx = acc.getContext('2d'); accCtx.globalAlpha = 1; accCtx.drawImage(bmp, 0, 0); accN = 1;
-        } else { accN++; accCtx.globalAlpha = 1 / accN; accCtx.drawImage(bmp, 0, 0); }
+        accumulate(bmp, m.wt || 1, m.acc === 1);
         if (bmp.close) bmp.close();
-        const old = frame && frame.img; frame = { img: acc, m: null }; draw();
+        const old = frame && frame.img;
+        frame = { img: acc, m: (vview && typeof m.yaw === 'number') ? Object.assign({ yaw: m.yaw, pitch: m.pitch }, vview) : null }; draw();
         if (gl && old && old !== acc && old.close) old.close();
-        const fin = m.level >= m.levels; vfinal = true; vlast = performance.now();
+        vfinal = true; vlast = performance.now();
+        hdPct = 100 * m.spp / (m.total || m.spp); hdFin = m.level >= m.levels; hdSpp = m.spp; hdQ = m.q || 1; hdSeenT = vlast;
         if (state === 'connecting') show('live');
         chip.style.display = 'flex'; hdBtn.style.display = 'block';
-        chip.classList.toggle('final', fin); chipT.textContent = fin ? 'Final image' : 'Refining';
-        chipN.textContent = m.spp + ' spp' + (m.q === 2 ? ' · 200 %' : '');
         return;
       }
       if (typeof ev.data !== 'string' && VP) {
         // Viewport-Weg: jedes Bild ist ein fertiges JPEG des Blender-Viewports
-        const seq = ++vseq, sockNow = ws; let bmp = null;
+        const seq = ++vseq, sockNow = ws, q = vq; let bmp = null;
         try { bmp = await createImageBitmap(ev.data); } catch (e) {}
         try { if (sockNow.readyState === 1) sockNow.send('{"t":"ack"}'); } catch (e) {}      // bestaetigen: der Server schickt nie mehr als ein paar Bilder voraus
         if (!bmp || seq < vshown || sockNow !== ws) { if (bmp && bmp.close) bmp.close(); return; }
         vshown = seq;
-        const old = frame && frame.img; frame = { img: bmp, m: null }; draw();
+        const ph = phist.get(q) || sent || pose;
+        const old = frame && frame.img; frame = { img: bmp, m: (vview && ph) ? Object.assign({ yaw: ph.yaw, pitch: ph.pitch }, vview) : null }; draw();
         if (gl && old && old.close) old.close();
         const now = performance.now(); vlast = now; vtimes.push(now); while (vtimes.length && now - vtimes[0] > 1000) vtimes.shift();
-        if (state === 'connecting') show('live');
-        chip.style.display = 'flex'; hdBtn.style.display = 'block'; chip.classList.remove('final'); vfinal = false;
-        chipT.textContent = 'Rendering'; chipN.textContent = vtimes.length + ' fps';
+        if (state === 'connecting') { show('live'); lastSendT = now - 500; }      // ab jetzt zaehlt die Ruhezeit fuer die Statusanzeige
+        chip.style.display = 'flex'; hdBtn.style.display = 'block'; vfinal = false;
         return;
       }
       if (typeof ev.data !== 'string') {
@@ -246,28 +288,26 @@
         try { bmp = await createImageBitmap(blob); } catch (e) { return; }
         let src = bmp;
         if (m && m.acc) {            // Endbild kommt in mehreren Durchgaengen -> laufend mitteln
-          if (m.acc === 1 || !acc || acc.width !== bmp.width || acc.height !== bmp.height) {
-            acc = acc || document.createElement('canvas'); acc.width = bmp.width; acc.height = bmp.height;
-            accCtx = acc.getContext('2d'); accCtx.globalAlpha = 1; accCtx.drawImage(bmp, 0, 0); accN = 1;
-          } else { accN++; accCtx.globalAlpha = 1 / accN; accCtx.drawImage(bmp, 0, 0); }
-          src = acc;
+          src = accumulate(bmp, 1, m.acc === 1);
         }
         frame = { img: src, m }; draw();
         if (state === 'connecting') show('live');
         if (m) {
           chip.style.display = 'flex'; hdBtn.style.display = 'block';
           const fin = m.level >= m.levels;
-          chip.classList.toggle('final', fin);
-          chipT.textContent = m.level === 0 ? 'Moving' : (fin ? 'Final image' : 'Refining');
-          chipN.textContent = m.spp + ' spp · ' + (m.ms / 1000).toFixed(1) + ' s' + (m.q === 2 ? ' · 200 %' : '');
+          if (m.level === 0) setStatus('moving', 'Moving', 'preview', 0);
+          else setStatus(fin ? 'final' : 'refining', fin ? 'Sharp image' : 'Hold still \u2013 sharpening', m.spp + ' samples' + (m.q === 2 ? ' \u00b7 200 %' : ''), fin ? 100 : 100 * m.spp / 256);
         }
         return;
       }
       let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
-      if (m.t === 'status') { gotStatus = true; if (state === 'connecting') cP.textContent = m.msg; else if (m.hd != null) { chipT.textContent = m.msg; chipN.textContent = ''; if (m.hd === 0) { hd = false; hdBtn.classList.remove('on'); } } }
+      if (m.t === 'status') { gotStatus = true; if (state === 'connecting') cP.textContent = m.msg; }
+      else if (m.t === 'vf') vq = m.q;
+      else if (m.t === 'hdnone') { if (m.pq === pseq) hdNone = true; }
       else if (m.t === 'hdframe') { hdMeta = m; hdParts = []; hdGot = 0; }
       else if (m.t === 'ready') { if (m.srv) document.getElementById('ver').textContent = 'v' + PAGE_VERSION + ' · cloud ' + m.srv; if (pose) sendPose(); else { pose = m.pose; sent = { yaw: pose.yaw, pitch: pose.pitch, x: pose.x, y: pose.y, z: pose.z }; }
-        if (m.bounds) bounds = m.bounds; if (!home) home = Object.assign({}, m.pose); sendHd(); }      // nach Reconnect an alter Stelle weiter
+        if (m.bounds) bounds = m.bounds; if (!home) home = Object.assign({}, m.pose);
+        vview = m.oth ? { th: m.th, tv: m.tv, oth: m.oth, otv: m.otv } : null; sendHd(); }      // nach Reconnect an alter Stelle weiter
       else if (m.t === 'frame') meta = m;
       else if (m.t === 'idle') show('idle', 'Still there?', 'The cloud GPU shuts down to save costs.', m.left);
       else if (m.t === 'awake') show('live');
@@ -394,6 +434,17 @@
     }).catch(() => {});
   }
 
+  function updateStatus(t) {
+    if (VP && state === 'live' && vlast) {
+      // Statusanzeige: bewegt (orange) -> stillhalten, wird schaerfer (blau, Fortschritt) -> fertig (gruen)
+      const since = t - lastSendT;
+      if (since < 450) setStatus('moving', 'Moving', (vtimes.length && t - vlast < 1200 ? vtimes.length + ' fps \u00b7 ' : '') + 'preview', 0);
+      else if (hdFin || (hdNone && t - vlast > 1500) || (!hdSeenT && since > 30000 && t - vlast > 5000)) setStatus('final', 'Sharp image', hdFin ? hdSpp + ' samples' + (hdQ === 2 ? ' \u00b7 200 %' : '') : '', 100);
+      else setStatus('refining', 'Hold still \u2013 sharpening', hdSeenT ? Math.round(hdPct) + ' %' : '', hdSeenT ? Math.max(4, hdPct) : Math.min(3, since / 700));
+    }
+  }
+  setInterval(() => updateStatus(performance.now()), 300);      // auch wenn der Bildtakt pausiert (Tab im Hintergrund)
+
   let tPrev = performance.now();
   function tick(t, viaXr) {
     if (xr && !viaXr) return;                       // der Raum-Modus hat seinen eigenen Takt (xrFrame)
@@ -436,10 +487,8 @@
         clampPose(); touch();
       }
     }
-    if (pose && frame && !VP && (pose.yaw !== drawnYaw || pose.pitch !== drawnPitch)) draw();
-    if (VP && !vfinal && state === 'live' && vlast && t - vlast > 1200) {                  // seit >1 s kein neues Bild: das Standbild ist fertig
-      vfinal = true; chip.classList.add('final'); chipT.textContent = 'Final image'; chipN.textContent = '';
-    }
+    if (pose && frame && (pose.yaw !== drawnYaw || pose.pitch !== drawnPitch)) draw();      // kleine Drehungen sofort im vorhandenen Bild ausgleichen
+    updateStatus(t);
     if (!viaXr) requestAnimationFrame(tick);
   }
 

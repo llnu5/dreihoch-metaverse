@@ -33,7 +33,7 @@ SUPABASE_URL = 'https://static.63.89.13.49.clients.your-server.de'
 # oeffentlicher (anon) Schluessel - derselbe wie im Viewer, nur zum Lesen der Projektzeile
 SUPABASE_ANON = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoiYW5vbiIsImlzcyI6InN1cGFiYXNlIiwiaWF0IjoxNzkyNDA2NDM4LCJleHAiOjE5NTAwODY0Mzh9.Muyz13I6F-ZRs3Waez3lGAEqtBjM41QZhumgr5A-CSY'
 
-VERSION = '56'         # wird im Browser neben der Seiten-Version angezeigt - bei jeder Aenderung an der Cloud hochzaehlen
+VERSION = '57'         # wird im Browser neben der Seiten-Version angezeigt - bei jeder Aenderung an der Cloud hochzaehlen
 IDLE_AFTER = 30        # Sekunden ohne Eingabe, bis der Countdown erscheint
 COUNTDOWN = 30         # Sekunden Countdown, danach wird beendet
 SESSION_MAX = 20 * 60  # laengste Sitzung
@@ -237,6 +237,7 @@ def live():
 #  Viewport-Aufloesung (Pixelgroesse), Entrauscher, Takt der Kamera-Lagen und Objektanzahl aendern NICHTS daran.
 #  Deshalb: kleines Fenster mit Software-Grafik fuer die Bewegung; das scharfe Standbild rendert stream_view.py extra.
 # =====================================================================================================
+VIEW_MARGIN_DEG = 3.2          # Ueberrand rund ums Bild: Spielraum, in dem der Browser kleine Drehungen selbst ausgleicht
 VIEW_MOVE_PIXELS = 360000      # Groesse des Viewports (Bewegungsbild) - kleiner = mehr Bilder je Sekunde
 VIEW_GPU_GRAPHICS = os.environ.get('DH_VIEW_GL', '') == 'gpu'      # Fenster ueber die GPU zeichnen (VirtualGL)? gemessen langsamer
 VIEW_FPS = 30                  # so oft wird der Bildschirm abgegriffen
@@ -267,7 +268,7 @@ view_image = (
               max_containers=MAX_VIEWERS, volumes={'/cache': cache}, region=REGION, routing_region=ROUTING)
 @modal.asgi_app()
 def view():
-    import asyncio, json, subprocess, time, urllib.request
+    import asyncio, collections, json, subprocess, time, urllib.request
     from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
     web = FastAPI(title='Dreihoch Stream (viewport)')
@@ -310,7 +311,12 @@ def view():
         vh = (min(cw * ch, float(VIEW_MOVE_PIXELS)) / a) ** 0.5
         if a >= 1.0: vh = max(480.0, vh)
         vw = max(240, int(vh * a / 2) * 2); vh = max(240, int(vh / 2) * 2)
-        return max(640, vw), max(480, vh), vw, vh
+        # Fenster etwas groesser als das Bild des Besuchers: Platz fuer den Ueberrand (Linse der Szene hier nur geschaetzt,
+        # stream_view.py rechnet mit der echten und passt den Ausschnitt ins Fenster ein)
+        import math
+        th, tv = (0.58, 0.58 / a) if a >= 1.0 else (0.58 * a, 0.58); mg = math.radians(VIEW_MARGIN_DEG)
+        gw = math.tan(math.atan(th) + mg) / th; gh = math.tan(math.atan(tv) + mg) / tv
+        return max(640, int(vw * gw / 2) * 2), max(480, int(vh * gh / 2) * 2), vw, vh
 
     @web.websocket('/ws')
     async def ws(sock: WebSocket, p: str = ''):
@@ -371,7 +377,7 @@ def view():
             await say('Starting Blender ...')
             cmd = (['/opt/VirtualGL/bin/vglrun', '-d', 'egl'] if hw else []) + [
                 '/opt/blender/blender', '--factory-startup', '--gpu-backend', 'opengl', '--window-geometry', '0', '0', str(W), str(H),
-                '--python', '/opt/dreihoch/stream_view.py', '--', str(port), blend, str(W), str(H), str(VW), str(VH)]
+                '--python', '/opt/dreihoch/stream_view.py', '--', str(port), blend, str(W), str(H), str(VW), str(VH), '%.5f' % (VIEW_MARGIN_DEG * 0.0174533)]
             blender = await asyncio.create_subprocess_exec(
                 *cmd, env=dict(os.environ, DISPLAY=DISPLAY, OPTIX_CACHE_PATH='/cache/optix', LP_NUM_THREADS='8', vblank_mode='0'),
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
@@ -391,6 +397,7 @@ def view():
 
             state = {'input': time.time(), 'idle': False, 'frames': 0, 'in_flight': 0, 'latest': None, 'blank': None, 'live': False, 'ready_at': 0.0,
                      'grabbed': 0, 'pose_t': 0.0, 'lat': [], 'hd_hold': False,
+                     'pq': collections.deque(maxlen=240),
                      'track': {'last': None, 'lo': [1e9] * 3, 'hi': [-1e9] * 3, 'step': 0.0, 'step_src': '', 'n': {}}}
             fresh = asyncio.Event()
             out_lock = asyncio.Lock()          # ein 200-%-Bild (Kopf + Stuecke) darf nicht von Viewport-Bildern unterbrochen werden
@@ -402,9 +409,10 @@ def view():
                     try: m = json.loads(line.decode('utf-8'))
                     except Exception: continue
                     if m.get('t') == 'ready':
-                        m['w'] = VW; m['h'] = VH; m['srv'] = VERSION; state['ready_at'] = time.time()
+                        m['srv'] = VERSION; state['cap'] = m.get('cap') or [X0, Y0, VW, VH]; state['ready_at'] = time.time()
                     if m.get('t') == 'hdframe':                          # 200-%-Standbild: Kopf, dann das Bild in Stuecken (<= 2 MiB je Nachricht)
                         data = await reader.readexactly(int(m['n']))
+                        if m.get('pq') is not None and m['pq'] != state.get('last_q', 0): continue     # gehoert zu einer aelteren Kamera-Lage
                         async with out_lock:
                             state['hd_hold'] = True                     # bis zur naechsten Eingabe keine Viewport-Bilder mehr darueberlegen
                             await sock.send_text(json.dumps(m))
@@ -418,7 +426,7 @@ def view():
                 while not state['ready_at']: await asyncio.sleep(0.1)
                 ff = await asyncio.create_subprocess_exec(
                     'ffmpeg', '-loglevel', 'error', '-fflags', 'nobuffer', '-f', 'x11grab', '-draw_mouse', '0', '-framerate', str(VIEW_FPS),
-                    '-video_size', '%dx%d' % (VW, VH), '-i', '%s+%d,%d' % (DISPLAY, X0, Y0), '-pix_fmt', 'yuvj420p', '-q:v', str(VIEW_JPEG_Q), '-threads', '2',
+                    '-video_size', '%dx%d' % (state['cap'][2], state['cap'][3]), '-i', '%s+%d,%d' % (DISPLAY, state['cap'][0], state['cap'][1]), '-pix_fmt', 'yuvj420p', '-q:v', str(VIEW_JPEG_Q), '-threads', '2',
                     '-flush_packets', '1', '-f', 'image2pipe', '-c:v', 'mjpeg', 'pipe:1',
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
                 procs.append(ff)
@@ -447,7 +455,11 @@ def view():
                         now = time.time(); state['grabbed'] += 1
                         if state['pose_t']:                              # Messung: Eingabe -> naechstes neues Bild auf dem Bildschirm
                             state['lat'].append(now - state['pose_t']); state['pose_t'] = 0.0
-                        state['latest'] = frame; fresh.set()
+                        # zu welcher Kamera-Lage gehoert das Bild? -> die juengste, die vor mehr als ~50 ms an Blender ging
+                        q = 0
+                        for tq, sq in reversed(state['pq']):
+                            if tq <= now - 0.05: q = sq; break
+                        state['latest'] = (frame, q); fresh.set()
 
             async def push():
                 """Immer nur das NEUESTE Bild schicken; staut es sich beim Besucher, werden Bilder ausgelassen."""
@@ -457,7 +469,8 @@ def view():
                     frame = state['latest']
                     if frame is None or state['hd_hold']: continue
                     state['latest'] = None; state['in_flight'] += 1; state['frames'] += 1
-                    async with out_lock: await sock.send_bytes(frame)
+                    async with out_lock:
+                        await sock.send_text('{"t":"vf","q":%d}' % frame[1]); await sock.send_bytes(frame[0])
 
             async def from_client():
                 while True:
@@ -470,6 +483,9 @@ def view():
                     elif t in ('pose', 'hd'):
                         state['input'] = time.time(); state['hd_hold'] = False
                         if t == 'hd' and not state['live']: state['pending_hd'] = m; continue      # erst das normale Bild zeigen
+                        if t == 'pose':
+                            try: state['last_q'] = int(m.get('q') or 0); state['pq'].append((state['input'], state['last_q']))
+                            except Exception: pass
                         if t == 'pose':                                  # Kamera-Weg mitschreiben (zum Nachvollziehen von "ins Leere gefallen")
                             try:
                                 xyz = (float(m['x']), float(m['y']), float(m['z'])); tr = state['track']
@@ -495,7 +511,7 @@ def view():
                     if not state['live']:                                       # laedt noch
                         if state['ready_at'] and now - state['ready_at'] > 25 and state.get('held'):
                             state['live'] = True; state['input'] = now          # Notbremse: zeigen, was da ist
-                            state['latest'] = state['held']; fresh.set()
+                            state['latest'] = (state['held'], 0); fresh.set()
                             if state.get('pending_hd'): writer.write((json.dumps(state.pop('pending_hd')) + chr(10)).encode('utf-8'))
                             print('[view] first image forced after 25s')
                         continue
