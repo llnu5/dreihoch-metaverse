@@ -88,7 +88,9 @@ def scene_bounds(sc, start):
         a = sorted(lo[i]); b = sorted(hi[i]); n = len(a)
         l = a[int(n * 0.03)]; h = b[min(n - 1, int(n * 0.97))]
         m = 2.0 + 0.2 * (h - l) if i < 2 else 0.0                       # waagerecht grosszuegig, senkrecht eng
-        out_lo.append(min(l - m, start[i] - 1.5) if i < 2 else min(l + 0.15, start[i] - 0.3))
+        # nach unten: hoechstens ~1,3 m unter die Start-Augenhoehe (Szenen haben oft Geometrie weit unter dem Boden -
+        # sonst haengt man nach einem Ortungsfehler unter dem Modell)
+        out_lo.append(min(l - m, start[i] - 1.5) if i < 2 else max(l + 0.15, start[i] - 1.3))
         out_hi.append(max(h + m, start[i] + 1.5) if i < 2 else max(h + 0.5, start[i] + 0.3))
     return [round(v, 3) for v in out_lo + out_hi]
 
