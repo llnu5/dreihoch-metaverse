@@ -46,7 +46,7 @@
 <body>
 <canvas id="view"></canvas>
 <!-- Versionsnummer: bei JEDER Aenderung an der Seite hochzaehlen (auch PAGE_VERSION unten) -->
-<div id="ver">v58</div>
+<div id="ver">v59</div>
 <div id="title" class="glass">Live from Blender</div>
 <div id="chip" class="glass"><span class="dot"></span><span id="chip-t">Moving</span><b id="chip-n"></b><i id="chip-bar"></i></div>
 <button id="hd" class="glass" type="button" title="Render the still image at double resolution (sharper, takes longer)">200 %</button>
@@ -65,7 +65,7 @@
 (() => {
   const pid = new URLSearchParams(location.search).get('p');
   const WS = window.STREAM_WS;
-  const PAGE_VERSION = '58';                 // sichtbar unten rechts; die Cloud meldet ihre eigene Nummer dazu
+  const PAGE_VERSION = '59';                 // sichtbar unten rechts; die Cloud meldet ihre eigene Nummer dazu
   // Zwei Wege: VP = Blender-Viewport wird abgefilmt (schnell, wie lokal); sonst ein Rendervorgang je Bild mit Ueberrand.
   const QS = location.search;
   const VP = !!window.STREAM_WS_VIEW && (/[?&]vp=1(&|$)/.test(QS) || (!!window.STREAM_VIEWPORT_DEFAULT && !/[?&]f12=1(&|$)/.test(QS)));
@@ -393,10 +393,10 @@
       const ref = await session.requestReferenceSpace('local');
       if (G && G.active) { G.stop(); if (bar) bar.refresh(); }
       xr = { session, ref, g2, base: null, p0: null, yawOff: 0 };
-      session.addEventListener('end', () => { xr = null; xrHold = performance.now() + 3000; clearTimeout(reTimer); if (xrBtn) xrBtn.style.background = ''; gMoving = false; gAnchor = null; requestAnimationFrame(tick); });
+      session.addEventListener('end', () => { xr = null; cv.style.opacity = '1'; xrHold = performance.now() + 3000; clearTimeout(reTimer); if (xrBtn) xrBtn.style.background = ''; gMoving = false; gAnchor = null; requestAnimationFrame(tick); });
       if (xrBtn) xrBtn.style.background = '#0a84ff';
       stay(); session.requestAnimationFrame(xrFrame);
-      if (bar) bar.say('Walk around - the camera follows your phone.');
+      if (bar) bar.say('The faint picture behind is what your phone sees for tracking. Walk around – the camera follows.');
     } catch (e) {
       xr = null; xrHold = performance.now() + 3000; if (bar) bar.say('Room tracking could not be started on this device.');
     }
@@ -428,6 +428,10 @@
         xr.badT = t;
       }
       if (xr.base && xr.badT && t - xr.badT < 1000) { xr.base = { x: pose.x, y: pose.y, z: pose.z }; xr.p0 = [p.x, p.y, p.z]; }      // stehen bleiben
+      // Kamerabild durchscheinen lassen: die ersten 4 s und solange die Ortung instabil ist. So sieht man, WAS das Handy zur
+      // Ortung sieht (welche Kamera, verdeckt, zu dunkel, kahle Wand).
+      const peek = t - xr.t0 < 4000 || (xr.badT && t - xr.badT < 1500 && t - xr.t0 >= 800);
+      if (peek !== xr.peek) { xr.peek = peek; cv.style.transition = 'opacity .3s'; cv.style.opacity = peek ? '0.45' : '1'; }
       if (!xr.base) { xr.base = { x: pose.x, y: pose.y, z: pose.z }; xr.p0 = [p.x, p.y, p.z]; xr.yawOff = pose.yaw - yawX; }      // Raum stabilisieren
       const dx = p.x - xr.p0[0], dy = -(p.z - xr.p0[2]), dz = p.y - xr.p0[1], c = Math.cos(xr.yawOff), sn = Math.sin(xr.yawOff);
       pose.x = xr.base.x + c * dx - sn * dy; pose.y = xr.base.y + sn * dx + c * dy; pose.z = xr.base.z + dz;
