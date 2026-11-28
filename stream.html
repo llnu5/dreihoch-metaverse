@@ -27,7 +27,9 @@
   #title { position:fixed; left:16px; top:16px; padding:7px 13px; border-radius:99px; font-size:12.5px; font-weight:600; z-index:4; max-width:50vw; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   #hud { position:fixed; left:16px; bottom:16px; padding:11px 14px; border-radius:16px; font-size:12px; color:var(--label2); line-height:1.7; z-index:4; }
   #hud kbd { display:inline-block; min-width:16px; padding:1px 5px; border-radius:5px; background:rgba(120,120,128,.36); color:#fff; font:600 11px var(--font); text-align:center; }
-  @media (max-width: 520px) { #chip b { display:none; } #title { max-width: calc(100vw - 170px); } }
+  @media (max-width: 520px) { #chip b { display:none; } #hd { top:54px; } #title { max-width: calc(100vw - 170px); } }
+  #hd { position:fixed; right:16px; top:58px; height:32px; padding:0 13px; border-radius:99px; font:600 12.5px var(--font); color:var(--label2); cursor:pointer; z-index:4; display:none; }
+  #hd.on { background:var(--blue); border-color:var(--blue); color:#fff; }
   [hidden] { display:none !important; }
 </style>
 </head>
@@ -35,6 +37,7 @@
 <canvas id="view"></canvas>
 <div id="title" class="glass">Live from Blender</div>
 <div id="chip" class="glass"><span class="dot"></span><span id="chip-t">Moving</span><b id="chip-n"></b></div>
+<button id="hd" class="glass" type="button" title="Render the still image at double resolution (sharper, takes longer)">200 %</button>
 <div id="hud" class="glass"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> move &nbsp; <kbd>Q</kbd><kbd>E</kbd> down / up<br>Drag = look around &nbsp; <kbd>1</kbd>–<kbd>4</kbd> speed</div>
 <div id="card" class="glass">
   <div class="spin" id="spin"></div>
@@ -75,7 +78,7 @@
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     cv.width = Math.round(innerWidth * dpr); cv.height = Math.round(innerHeight * dpr);
     draw();
-    if (ws && ws.readyState === 1) ws.send(JSON.stringify({ t: 'aspect', a: innerWidth / innerHeight }));
+    sendScreen();
   }
   // Das Bild zeigt mehr, als der Bildschirm braucht (Ueberrand). Weicht die aktuelle Blickrichtung von der
   // des Bildes ab, wird es hier sofort perspektivisch richtig umgerechnet - ohne auf ein neues Bild aus der
@@ -145,6 +148,16 @@
     ctx.drawImage(img, -w / 2, -h / 2, w, h);
     ctx.setTransform(1, 0, 0, 1, 0, 0);
   }
+  // Bildschirm an Blender melden: Seitenverhaeltnis, Hoehe in Pixeln (= 100 %) und ob im Stand 200 % gewuenscht sind
+  let hd = false; try { hd = localStorage.getItem('dh_stream_hd') === '1'; } catch (e) {}
+  const hdBtn = document.getElementById('hd'); hdBtn.classList.toggle('on', hd);
+  function sendScreen() {
+    if (ws && ws.readyState === 1) ws.send(JSON.stringify({ t: 'aspect', a: cv.width / cv.height, h: cv.height, q: hd ? 2 : 1 }));
+  }
+  hdBtn.addEventListener('click', () => {
+    hd = !hd; hdBtn.classList.toggle('on', hd); try { localStorage.setItem('dh_stream_hd', hd ? '1' : '0'); } catch (e) {}
+    sendScreen(); stay();
+  });
   function sendPose() {
     if (!ws || ws.readyState !== 1 || !pose) return;
     ws.send(JSON.stringify({ t: 'pose', x: pose.x, y: pose.y, z: pose.z, yaw: pose.yaw, pitch: pose.pitch }));
@@ -163,15 +176,19 @@
     // solange noch keine Meldung vom Server da ist, wartet Modal auf eine freie GPU
     const mine = ++attempt; gotStatus = false;
     setTimeout(() => { if (mine === attempt && state === 'connecting' && !gotStatus) cP.textContent = 'Cloud GPUs are busy right now – still waiting for a free one …'; }, 15000);
-    chip.style.display = 'none';
+    chip.style.display = 'none'; hdBtn.style.display = 'none';
     try { if (ws) ws.close(); } catch (e) {}
     ws = new WebSocket(WS + '?p=' + encodeURIComponent(pid));
     ws.binaryType = 'blob';
-    ws.onopen = () => ws.send(JSON.stringify({ t: 'aspect', a: innerWidth / innerHeight }));
+    ws.onopen = () => sendScreen();
+    let parts = [], got = 0;
     ws.onmessage = async (ev) => {
       if (typeof ev.data !== 'string') {
         const m = meta; let bmp;
-        try { bmp = await createImageBitmap(ev.data); } catch (e) { return; }
+        parts.push(ev.data); got += ev.data.size;                                  // grosse Bilder kommen in Stuecken
+        if (m && m.n && got < m.n) return;
+        const blob = parts.length === 1 ? parts[0] : new Blob(parts, { type: 'image/jpeg' }); parts = []; got = 0;
+        try { bmp = await createImageBitmap(blob); } catch (e) { return; }
         let src = bmp;
         if (m && m.acc) {            // Endbild kommt in mehreren Durchgaengen -> laufend mitteln
           if (m.acc === 1 || !acc || acc.width !== bmp.width || acc.height !== bmp.height) {
@@ -183,11 +200,11 @@
         frame = { img: src, m }; draw();
         if (state === 'connecting') show('live');
         if (m) {
-          chip.style.display = 'flex';
+          chip.style.display = 'flex'; hdBtn.style.display = 'block';
           const fin = m.level >= m.levels;
           chip.classList.toggle('final', fin);
           chipT.textContent = m.level === 0 ? 'Moving' : (fin ? 'Final image' : 'Refining');
-          chipN.textContent = m.spp + ' spp · ' + (m.ms / 1000).toFixed(1) + ' s';
+          chipN.textContent = m.spp + ' spp · ' + (m.ms / 1000).toFixed(1) + ' s' + (m.q === 2 ? ' · 200 %' : '');
         }
         return;
       }
@@ -198,9 +215,9 @@
       else if (m.t === 'idle') show('idle', 'Still there?', 'The cloud GPU shuts down to save costs.', m.left);
       else if (m.t === 'awake') show('live');
       else if (m.t === 'error') show('ended', 'Something went wrong', m.msg || '');
-      else if (m.t === 'bye') { show('ended', m.reason === 'idle' ? 'Paused' : (m.reason === 'limit' ? 'Session ended' : 'Stopped'), m.msg || ''); chip.style.display = 'none'; }
+      else if (m.t === 'bye') { show('ended', m.reason === 'idle' ? 'Paused' : (m.reason === 'limit' ? 'Session ended' : 'Stopped'), m.msg || ''); chip.style.display = 'none'; hdBtn.style.display = 'none'; }
     };
-    ws.onclose = () => { if (state !== 'ended') { show('ended', 'Disconnected', 'The connection was closed.'); chip.style.display = 'none'; } };
+    ws.onclose = () => { if (state !== 'ended') { show('ended', 'Disconnected', 'The connection was closed.'); chip.style.display = 'none'; hdBtn.style.display = 'none'; } };
   }
 
   // ---- Steuerung (wie im Viewer: ziehen = umsehen, WASD = bewegen)

@@ -21,15 +21,20 @@ from mathutils import Matrix, Vector
 
 PORT = int(sys.argv[sys.argv.index('--') + 1])
 OUT = os.path.join('/dev/shm' if os.path.isdir('/dev/shm') else os.environ.get('TMPDIR', '/tmp'), 'dh_frame.jpg')
-MOVE = (480, 4)          # (Bildhoehe, Samples) in Bewegung. Gemessen (L40S): jeder Rendervorgang kostet ~70 ms fest,
-                         # 360p/4 = 96 ms, 540p/4 = 123 ms, 720p/4 = 159 ms -> Aufloesung ist fast gratis, Tempo kaum zu holen
-PREVIEW = (720, 24)      # erste Stufe im Stand
-FINAL_H = 1080           # Endbild: Hoehe ...
-FINAL_SPP = 256          # ... und Samples insgesamt, verteilt auf Durchgaenge von je etwa
-PASS_BUDGET = 0.5        # ... so vielen Sekunden
-MAX_PASSES = 16
+# Aufloesung richtet sich nach dem Bildschirm des Besuchers (Hoehe in Pixeln, vom Browser gemeldet):
+#   in Bewegung 1/3, im Stand 100 % - oder 200 %, wenn der Besucher das einschaltet.
+# Gemessen (L40S): jeder Rendervorgang kostet ~70 ms fest (360p/4 spp = 96 ms, 540p = 123 ms, 720p = 159 ms),
+# die kleinere Aufloesung in Bewegung bringt deshalb nur wenig Tempo.
+MOVE_SCALE = 1.0 / 3.0; MOVE_SPP = 2                    # 2 Samples + Entrauscher: in Bewegung zaehlt Tempo
+MOVE_MAX_PIXELS = 320000                                 # Bewegungsbild hoechstens so gross (samt Ueberrand). Gemessen: ~70 ms fest + ~125 ms je
+                                                         # Megapixel (Farbumrechnung, JPEG, Entrauscher) - die Samples fallen kaum ins Gewicht
+PREVIEW_SCALE = 0.6; PREVIEW_SPP = 24                    # erste, schnelle Stufe im Stand
+FINAL_SPP = {1: 256, 2: 128}                             # Samples des Endbilds bei 100 % / 200 % (200 % = 4 Bildpunkte je Bildschirmpunkt)
+PASS_BUDGET = {1: 0.5, 2: 1.5}                           # Endbild in Durchgaengen von etwa so vielen Sekunden ...
+MAX_PASSES = {1: 16, 2: 8}                               # ... hoechstens so viele (bei 200 % sind die Bilder gross)
+MAX_SIDE = 4096                                          # groesste Bildkante (Textur-Grenze vieler Handys)
 LEVELS = 2
-MARGIN_MOVE = (math.radians(9.0), math.radians(7.0))     # Ueberrand (waagerecht, senkrecht) in Bewegung: gross, kostet dort kaum Zeit
+MARGIN_MOVE = (math.radians(7.0), math.radians(6.0))     # Ueberrand (waagerecht, senkrecht) in Bewegung
 MARGIN_STILL = (math.radians(4.0), math.radians(4.0))    # im Stand: klein, damit das Endbild nicht viel laenger rechnet (~1,5x Flaeche)
 OPT = {}                                                 # Optik der Original-Kamera
 
@@ -133,11 +138,15 @@ def frame_view(cam, height, aspect, margin):
         if o['fit'] == 'HORIZONTAL' or a >= 1.0: th = large; tv = th / a
         else: tv = large; th = tv * a
     oth = math.tan(min(1.45, math.atan(th) + margin[0])); otv = math.tan(min(1.45, math.atan(tv) + margin[1]))
-    W = min(4096, max(64, int(round(w * oth / th / 2.0)) * 2)); H = min(4096, max(64, int(round(h * otv / tv / 2.0)) * 2))
+    W = w * oth / th; H = h * otv / tv
+    k = min(1.0, MAX_SIDE / W, MAX_SIDE / H)                  # zu gross: beide Kanten gleich verkleinern
+    W = max(64, int(round(W * k / 2.0)) * 2); H = max(64, int(round(H * k / 2.0)) * 2)
     otv = oth * H / float(W)                                  # passend zu den ganzen Pixeln
     d = cam.data
-    d.sensor_fit = 'HORIZONTAL'; d.sensor_width = o['sw']; d.lens = o['sw'] / (2.0 * oth)
-    d.shift_x = o['shift_x'] * large / oth; d.shift_y = o['shift_y'] * large / oth      # Shift der Original-Kamera behalten
+    want = (o['sw'] / (2.0 * oth), o['shift_x'] * large / oth, o['shift_y'] * large / oth)     # Shift der Original-Kamera behalten
+    if o.get('set') != want:                                  # nur schreiben, wenn sich etwas aendert (sonst gleicht Blender unnoetig ab)
+        d.sensor_fit = 'HORIZONTAL'; d.sensor_width = o['sw']; d.lens, d.shift_x, d.shift_y = want
+        o['set'] = want
     return W, H, {'th': round(th, 5), 'tv': round(tv, 5), 'oth': round(oth, 5), 'otv': round(otv, 5)}
 
 
@@ -166,6 +175,7 @@ def render(sc, w, h, samples, seed=0):
 def main():
     sc, cam, pose, gpu = setup()
     aspect = 16.0 / 9.0
+    screen_h = 1080; quality = 1          # Bildschirmhoehe des Besuchers in Pixeln; 1 = 100 %, 2 = 200 % im Stand
     send({'t': 'ready', 'pose': pose, 'lens': float(cam.data.lens), 'gpu': gpu})
     send({'t': 'status', 'msg': 'Loading ray tracing (first image takes a moment) ...'})
     dirty = True; first = True; here = {}
@@ -180,36 +190,43 @@ def main():
                 pose = {k2: float(m[k2]) for k2 in ('x', 'y', 'z', 'yaw', 'pitch')}; dirty = True
             elif t == 'aspect':
                 a = max(0.4, min(3.5, float(m.get('a', aspect))))
+                sh = int(max(240, min(2400, float(m.get('h', screen_h))))); q = 2 if int(m.get('q', quality)) == 2 else 1
                 if abs(a - aspect) > 0.01: aspect = a; dirty = True
+                if sh != screen_h or q != quality: screen_h = sh; quality = q; stage = 0     # nur die Stand-Bilder neu, kein Bewegungsbild
             elif t == 'bench':
                 bench(sc, cam, pose, aspect); dirty = True
         if dirty:
             apply_pose(cam, pose); dirty = False; stage = 0
             here = {'yaw': round(pose['yaw'], 5), 'pitch': round(pose['pitch'], 5)}       # Blickrichtung dieses und der folgenden Bilder
-            w, h, view = frame_view(cam, MOVE[0], aspect, MARGIN_MOVE)
-            data, dt = render(sc, w, h, MOVE[1])
-            send(dict(view, **here, t='frame', n=len(data), w=w, h=h, spp=MOVE[1], level=0, levels=LEVELS, ms=int(dt * 1000), first=first), data)
+            mh = max(160, screen_h * MOVE_SCALE)
+            w, h, view = frame_view(cam, mh, aspect, MARGIN_MOVE)
+            if w * h > MOVE_MAX_PIXELS:                                       # grosser/hochaufloesender Bildschirm: weiter verkleinern
+                w, h, view = frame_view(cam, max(120, mh * math.sqrt(MOVE_MAX_PIXELS / float(w * h))), aspect, MARGIN_MOVE)
+            data, dt = render(sc, w, h, MOVE_SPP)
+            send(dict(view, **here, t='frame', n=len(data), w=w, h=h, spp=MOVE_SPP, level=0, levels=LEVELS, ms=int(dt * 1000), first=first), data)
             if first: print('[stream] first frame after %.1fs (%s, denoise=%s, %dx%d)' % (dt, gpu, sc.cycles.use_denoising, w, h), flush=True)
             first = False
             continue
+        if not here: here = {'yaw': round(pose['yaw'], 5), 'pitch': round(pose['pitch'], 5)}
         if stage == 0:
-            w, h, view = frame_view(cam, PREVIEW[0], aspect, MARGIN_STILL)
-            data, dt = render(sc, w, h, PREVIEW[1])
-            send(dict(view, **here, t='frame', n=len(data), w=w, h=h, spp=PREVIEW[1], level=1, levels=LEVELS, ms=int(dt * 1000)), data)
+            w, h, view = frame_view(cam, max(240, screen_h * PREVIEW_SCALE), aspect, MARGIN_STILL)
+            data, dt = render(sc, w, h, PREVIEW_SPP)
+            send(dict(view, **here, t='frame', n=len(data), w=w, h=h, spp=PREVIEW_SPP, level=1, levels=LEVELS, ms=int(dt * 1000)), data)
             # aus der Vorschau schaetzen, wie viele Samples in einen Durchgang passen
-            per = max(1e-10, dt - 0.06) / float(PREVIEW[1] * w * h)                 # Sekunden je Sample und Pixel
-            fw, fh, _ = frame_view(cam, FINAL_H, aspect, MARGIN_STILL)
-            pass_spp = max(8, min(FINAL_SPP, int(PASS_BUDGET / (per * fw * fh))))
-            n_pass = min(MAX_PASSES, int(math.ceil(FINAL_SPP / float(pass_spp))))
-            pass_spp = int(math.ceil(FINAL_SPP / float(n_pass)))
-            k = 0; acc_ms = 0.0; stage = 1
+            per = max(1e-10, dt - 0.06) / float(PREVIEW_SPP * w * h)                # Sekunden je Sample und Pixel
+            q = quality; total = FINAL_SPP[q]
+            fw, fh, _ = frame_view(cam, screen_h * q, aspect, MARGIN_STILL)
+            pass_spp = max(8, min(total, int(PASS_BUDGET[q] / (per * fw * fh))))
+            n_pass = min(MAX_PASSES[q], int(math.ceil(total / float(pass_spp))))
+            pass_spp = int(math.ceil(total / float(n_pass)))
+            k = 0; acc_ms = 0.0; stage = 1; final_q = q; final_h = screen_h * q
         elif stage == 1:
             k += 1
-            w, h, view = frame_view(cam, FINAL_H, aspect, MARGIN_STILL)
+            w, h, view = frame_view(cam, final_h, aspect, MARGIN_STILL)
             data, dt = render(sc, w, h, pass_spp, seed=k)
             acc_ms += dt; last = (k >= n_pass)
-            send(dict(view, **here, t='frame', n=len(data), w=w, h=h, spp=min(FINAL_SPP, k * pass_spp), level=LEVELS if last else 1, levels=LEVELS,
-                      ms=int(acc_ms * 1000), acc=k, of=n_pass), data)
+            send(dict(view, **here, t='frame', n=len(data), w=w, h=h, spp=min(FINAL_SPP[final_q], k * pass_spp), level=LEVELS if last else 1, levels=LEVELS,
+                      ms=int(acc_ms * 1000), acc=k, of=n_pass, q=final_q), data)
             if last: stage = 2
 
 

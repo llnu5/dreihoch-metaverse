@@ -155,7 +155,9 @@ def live():
                         data = await reader.readexactly(int(m['n']))
                         if m.get('first'): state['input'] = time.time()        # die Wartezeit aufs erste Bild zaehlt nicht als Leerlauf
                         state['frames'] += 1
-                        await sock.send_text(json.dumps(m)); await sock.send_bytes(data)
+                        await sock.send_text(json.dumps(m))
+                        for i in range(0, len(data), 1000000):                 # Modal: hoechstens 2 MiB je Nachricht
+                            await sock.send_bytes(data[i:i + 1000000])
                     else:
                         await sock.send_text(json.dumps(m))
                         if m.get('t') == 'error': return 'worker'
