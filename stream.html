@@ -46,7 +46,7 @@
 <body>
 <canvas id="view"></canvas>
 <!-- Versionsnummer: bei JEDER Aenderung an der Seite hochzaehlen (auch PAGE_VERSION unten) -->
-<div id="ver">v57</div>
+<div id="ver">v58</div>
 <div id="title" class="glass">Live from Blender</div>
 <div id="chip" class="glass"><span class="dot"></span><span id="chip-t">Moving</span><b id="chip-n"></b><i id="chip-bar"></i></div>
 <button id="hd" class="glass" type="button" title="Render the still image at double resolution (sharper, takes longer)">200 %</button>
@@ -65,7 +65,7 @@
 (() => {
   const pid = new URLSearchParams(location.search).get('p');
   const WS = window.STREAM_WS;
-  const PAGE_VERSION = '57';                 // sichtbar unten rechts; die Cloud meldet ihre eigene Nummer dazu
+  const PAGE_VERSION = '58';                 // sichtbar unten rechts; die Cloud meldet ihre eigene Nummer dazu
   // Zwei Wege: VP = Blender-Viewport wird abgefilmt (schnell, wie lokal); sonst ein Rendervorgang je Bild mit Ueberrand.
   const QS = location.search;
   const VP = !!window.STREAM_WS_VIEW && (/[?&]vp=1(&|$)/.test(QS) || (!!window.STREAM_VIEWPORT_DEFAULT && !/[?&]f12=1(&|$)/.test(QS)));
@@ -411,10 +411,23 @@
       const p = vp.transform.position, q = vp.transform.orientation;
       const fx = -2 * (q.x * q.z + q.w * q.y), fy = -2 * (q.y * q.z - q.w * q.x), fz = -(1 - 2 * (q.x * q.x + q.y * q.y));   // Blickrichtung des Geraets
       const yawX = Math.atan2(-fz, fx), pitch = Math.asin(Math.max(-1, Math.min(1, fy)));
-      // Ortung verloren oder gesprungen (> 0,4 m von einem Bild zum naechsten): nicht mitspringen, sondern an Ort und Stelle neu verankern
-      const jump = xr.lastP && Math.hypot(p.x - xr.lastP[0], p.y - xr.lastP[1], p.z - xr.lastP[2]) > 0.4;
-      if (xr.base && (jump || vp.emulatedPosition)) { xr.base = { x: pose.x, y: pose.y, z: pose.z }; xr.p0 = [p.x, p.y, p.z]; }
-      xr.lastP = [p.x, p.y, p.z];
+      // Plausibilitaet der Ortung. Verliert das Handy die Ortung, rechnet es nur noch aus den Beschleunigungssensoren weiter und die
+      // Position rast davon (gemessen: 10 m/s). Deshalb: springt die Position (> 0,4 m von Bild zu Bild), meldet das Geraet "Position
+      // geschaetzt" oder ist sie schneller als ein Mensch geht, bleibt die Kamera stehen und wird an Ort und Stelle neu verankert,
+      // bis die Ortung 1 s lang wieder ruhig ist. Die Blickrichtung folgt weiter.
+      if (!xr.t0) xr.t0 = t;
+      let bad = !!vp.emulatedPosition || t - xr.t0 < 800;                     // die erste knappe Sekunde: Ortung baut sich erst auf
+      if (xr.lastP) {
+        const dist = Math.hypot(p.x - xr.lastP[0], p.y - xr.lastP[1], p.z - xr.lastP[2]), dts = Math.max(0.004, (t - xr.lastT) / 1000), v = dist / dts;
+        xr.speed = (xr.speed || 0) * 0.75 + v * 0.25;
+        if (dist > 0.4 || v > 4.0 || xr.speed > 2.2) bad = true;
+      }
+      xr.lastP = [p.x, p.y, p.z]; xr.lastT = t;
+      if (bad) {
+        if (t - xr.t0 >= 800 && (!xr.badT || t - xr.badT > 6000) && bar) bar.say('Room tracking is unstable – move slowly and point the phone at something with detail.');
+        xr.badT = t;
+      }
+      if (xr.base && xr.badT && t - xr.badT < 1000) { xr.base = { x: pose.x, y: pose.y, z: pose.z }; xr.p0 = [p.x, p.y, p.z]; }      // stehen bleiben
       if (!xr.base) { xr.base = { x: pose.x, y: pose.y, z: pose.z }; xr.p0 = [p.x, p.y, p.z]; xr.yawOff = pose.yaw - yawX; }      // Raum stabilisieren
       const dx = p.x - xr.p0[0], dy = -(p.z - xr.p0[2]), dz = p.y - xr.p0[1], c = Math.cos(xr.yawOff), sn = Math.sin(xr.yawOff);
       pose.x = xr.base.x + c * dx - sn * dy; pose.y = xr.base.y + sn * dx + c * dy; pose.z = xr.base.z + dz;
