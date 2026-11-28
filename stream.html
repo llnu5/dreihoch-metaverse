@@ -57,6 +57,8 @@
   const QS = location.search;
   const VP = !!window.STREAM_WS_VIEW && (/[?&]vp=1(&|$)/.test(QS) || (!!window.STREAM_VIEWPORT_DEFAULT && !/[?&]f12=1(&|$)/.test(QS)));
   let vseq = 0, vshown = 0, vtimes = [], vlast = 0, vfinal = false, sessA = 0, reTimer = null;
+  let lastClose = '';
+  let hdMeta = null, hdParts = [], hdGot = 0;          // 200-%-Standbild, das gerade eintrifft (Kopf + Stuecke)
   const cv = document.getElementById('view');
   const gl = cv.getContext('webgl', { alpha: false, antialias: false, preserveDrawingBuffer: true });
   const ctx = gl ? null : cv.getContext('2d');             // ohne WebGL: einfache Verschiebung (draw2d)
@@ -162,9 +164,11 @@
   function sendScreen() {
     if (ws && ws.readyState === 1) ws.send(JSON.stringify({ t: 'aspect', a: cv.width / cv.height, w: cv.width, h: cv.height, q: hd ? 2 : 1 }));
   }
+  // Viewport-Weg: 200 % = zusaetzliches Standbild in doppelter Aufloesung, sobald der Blick steht
+  function sendHd() { if (VP && ws && ws.readyState === 1) ws.send(JSON.stringify({ t: 'hd', on: hd, h: cv.height })); }
   hdBtn.addEventListener('click', () => {
     hd = !hd; hdBtn.classList.toggle('on', hd); try { localStorage.setItem('dh_stream_hd', hd ? '1' : '0'); } catch (e) {}
-    sendScreen(); stay();
+    sendScreen(); sendHd(); stay();
   });
   function sendPose() {
     if (!ws || ws.readyState !== 1 || !pose) return;
@@ -192,6 +196,24 @@
     ws.onopen = () => sendScreen();
     let parts = [], got = 0;
     ws.onmessage = async (ev) => {
+      if (typeof ev.data !== 'string' && VP && hdMeta) {
+        // 200-%-Standbild: mehrere Durchgaenge, die hier gemittelt werden
+        const m = hdMeta; hdParts.push(ev.data); hdGot += ev.data.size;
+        if (hdGot < m.n) return;
+        const blob = new Blob(hdParts, { type: 'image/jpeg' }); hdMeta = null; hdParts = []; hdGot = 0;
+        let bmp = null; try { bmp = await createImageBitmap(blob); } catch (e) { return; }
+        if (m.acc === 1 || !acc || acc.width !== bmp.width || acc.height !== bmp.height) {
+          acc = acc || document.createElement('canvas'); acc.width = bmp.width; acc.height = bmp.height;
+          accCtx = acc.getContext('2d'); accCtx.globalAlpha = 1; accCtx.drawImage(bmp, 0, 0); accN = 1;
+        } else { accN++; accCtx.globalAlpha = 1 / accN; accCtx.drawImage(bmp, 0, 0); }
+        if (bmp.close) bmp.close();
+        const old = frame && frame.img; frame = { img: acc, m: null }; draw();
+        if (gl && old && old !== acc && old.close) old.close();
+        const fin = m.level >= m.levels; vfinal = true; vlast = performance.now();
+        chip.classList.toggle('final', fin); chipT.textContent = fin ? 'Final image' : 'Refining';
+        chipN.textContent = m.spp + ' spp · 200 %';
+        return;
+      }
       if (typeof ev.data !== 'string' && VP) {
         // Viewport-Weg: jedes Bild ist ein fertiges JPEG des Blender-Viewports
         const seq = ++vseq, sockNow = ws; let bmp = null;
@@ -203,7 +225,7 @@
         if (gl && old && old.close) old.close();
         const now = performance.now(); vlast = now; vtimes.push(now); while (vtimes.length && now - vtimes[0] > 1000) vtimes.shift();
         if (state === 'connecting') show('live');
-        chip.style.display = 'flex'; chip.classList.remove('final'); vfinal = false;
+        chip.style.display = 'flex'; hdBtn.style.display = 'block'; chip.classList.remove('final'); vfinal = false;
         chipT.textContent = 'Rendering'; chipN.textContent = vtimes.length + ' fps';
         return;
       }
@@ -233,15 +255,21 @@
         return;
       }
       let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
-      if (m.t === 'status') { gotStatus = true; if (state === 'connecting') cP.textContent = m.msg; }
-      else if (m.t === 'ready') { if (pose) sendPose(); else { pose = m.pose; sent = { yaw: pose.yaw, pitch: pose.pitch }; } }      // nach Reconnect an alter Stelle weiter
+      if (m.t === 'status') { gotStatus = true; if (state === 'connecting') cP.textContent = m.msg; else if (m.hd != null) { chipT.textContent = m.msg; chipN.textContent = ''; if (m.hd === 0) { hd = false; hdBtn.classList.remove('on'); } } }
+      else if (m.t === 'hdframe') { hdMeta = m; hdParts = []; hdGot = 0; }
+      else if (m.t === 'ready') { if (pose) sendPose(); else { pose = m.pose; sent = { yaw: pose.yaw, pitch: pose.pitch }; } sendHd(); }      // nach Reconnect an alter Stelle weiter
       else if (m.t === 'frame') meta = m;
       else if (m.t === 'idle') show('idle', 'Still there?', 'The cloud GPU shuts down to save costs.', m.left);
       else if (m.t === 'awake') show('live');
       else if (m.t === 'error') show('ended', 'Something went wrong', m.msg || '');
       else if (m.t === 'bye') { show('ended', m.reason === 'idle' ? 'Paused' : (m.reason === 'limit' ? 'Session ended' : 'Stopped'), m.msg || ''); chip.style.display = 'none'; hdBtn.style.display = 'none'; }
     };
-    ws.onclose = () => { if (state !== 'ended') { show('ended', 'Disconnected', 'The connection was closed.'); chip.style.display = 'none'; hdBtn.style.display = 'none'; } };
+    const mine2 = ws;
+    ws.onclose = (e) => {
+      if (mine2 !== ws) return;                                   // eine alte Verbindung, die beim Neuverbinden geschlossen wurde
+      lastClose = e.code + (e.reason ? ' ' + e.reason : '');
+      if (state !== 'ended') { show('ended', 'Disconnected', 'The connection was closed.'); chip.style.display = 'none'; hdBtn.style.display = 'none'; }
+    };
   }
 
   // ---- Steuerung (wie im Viewer: ziehen = umsehen, WASD = bewegen)
@@ -269,6 +297,7 @@
   const G = window.DHGyro; let baseYaw = 0, gyroAligned = false;
   // Ab dieser Abweichung von der zuletzt angefragten Blickrichtung wird ein neues Bild verlangt. Darunter
   // verschiebt draw() das vorhandene Bild - haelt man das Handy einigermassen still, rechnet das Endbild durch.
+  const GYRO_START = 0.035, GYRO_REST = 0.012; let gMoving = false, gAnchor = null;      // Handy, Viewport-Weg (siehe tick)
   const REQ_WIDE = 0.035;       // ~2 Grad, wenn die Bilder Ueberrand haben
   const REQ_NONE = 0.004;       // ohne Ueberrand: praktisch sofort
   if (G && G.touchUI) {
@@ -292,7 +321,20 @@
       let dy = pose.yaw - sent.yaw; dy = Math.atan2(Math.sin(dy), Math.cos(dy));
       const dev = Math.max(Math.abs(dy) * Math.cos(pose.pitch), Math.abs(pose.pitch - sent.pitch));
       const gyro = !!(G && G.active), wide = !!(frame && frame.m && frame.m.oth);
-      if (VP) { if (dev > (gyro ? 0.006 : 0.0004)) touch(); }        // Viewport-Weg: jede Aenderung sofort; beim Handy ~0,35 Grad Totzone gegen Zittern
+      if (VP && gyro) {
+        // Handy in der Hand zittert. Damit das Standbild fertig rechnen kann: aus dem Stand erst ab ~2 Grad losdrehen,
+        // in Bewegung fein folgen, und wieder "Stand", sobald sich der Blick 0,4 s lang um weniger als ~0,7 Grad veraendert hat.
+        if (!gAnchor || t - gAnchor.t > 400) {
+          if (gAnchor) {
+            let ay = pose.yaw - gAnchor.yaw; ay = Math.atan2(Math.sin(ay), Math.cos(ay));
+            if (Math.max(Math.abs(ay) * Math.cos(pose.pitch), Math.abs(pose.pitch - gAnchor.pitch)) < GYRO_REST) gMoving = false;
+          }
+          gAnchor = { yaw: pose.yaw, pitch: pose.pitch, t };
+        }
+        if (!gMoving && dev > GYRO_START) gMoving = true;
+        if (gMoving && dev > 0.003) touch();
+      }
+      else if (VP) { if (dev > 0.0004) touch(); }                    // Viewport-Weg mit Maus/Tasten: jede Aenderung sofort
       else if (dev > (wide ? REQ_WIDE : REQ_NONE)) touch();
       else if (dev > 2e-4 && !gyro && state === 'live' && t - lastManual > 220) touch();   // Maus/Finger losgelassen: genau diese Richtung fertig rechnen
     }
@@ -316,7 +358,7 @@
       .then((r) => r.json()).then((rows) => { if (rows && rows[0]) { document.getElementById('title').textContent = rows[0].name + ' · live from Blender'; document.title = rows[0].name + ' · Live'; } }).catch(() => {});
   }
   // Zum Pruefen (stream.html?...&debug=1): Blick setzen, ohne auf Eingaben/Bildtakt angewiesen zu sein
-  if (/[?&]debug=1(&|$)/.test(location.search)) window.__stream = { pose: () => pose, frame: () => frame, setView: (y, p) => { pose.yaw = y; pose.pitch = p; draw(); }, send: sendPose };
+  if (/[?&]debug=1(&|$)/.test(location.search)) window.__stream = { pose: () => pose, frame: () => frame, closed: () => lastClose, setView: (y, p) => { pose.yaw = y; pose.pitch = p; draw(); }, send: sendPose };
   fit(); requestAnimationFrame(tick); connect();
 })();
 </script>

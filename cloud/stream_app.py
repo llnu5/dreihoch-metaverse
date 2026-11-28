@@ -232,7 +232,7 @@ def live():
 VIEW_MAX_PIXELS = 1000000      # Groesse des virtuellen Bildschirms (richtet sich nach dem Fenster des Besuchers)
 VIEW_FPS = 30                  # so oft wird der Bildschirm abgegriffen
 VIEW_JPEG_Q = 5                # ffmpeg -q:v (2 = beste Qualitaet ... 31)
-VIEW_IN_FLIGHT = 3             # hoechstens so viele Bilder unterwegs, die der Browser noch nicht bestaetigt hat
+VIEW_IN_FLIGHT = 6             # hoechstens so viele Bilder unterwegs, die der Browser noch nicht bestaetigt hat
 
 VGL = ("URL=$(curl -s https://api.github.com/repos/VirtualGL/virtualgl/releases/latest | grep browser_download_url "
        "| grep '/virtualgl_.*amd64.deb' | head -1 | cut -d'\"' -f4) && echo VirtualGL: $URL && wget -q $URL -O /tmp/vgl.deb "
@@ -373,8 +373,10 @@ def view():
             except asyncio.TimeoutError:
                 await bye('error', 'Blender did not start.'); return
 
-            state = {'input': time.time(), 'idle': False, 'frames': 0, 'in_flight': 0, 'latest': None, 'blank': None, 'live': False, 'ready_at': 0.0}
+            state = {'input': time.time(), 'idle': False, 'frames': 0, 'in_flight': 0, 'latest': None, 'blank': None, 'live': False, 'ready_at': 0.0,
+                     'grabbed': 0, 'pose_t': 0.0, 'lat': [], 'hd_hold': False}
             fresh = asyncio.Event()
+            out_lock = asyncio.Lock()          # ein 200-%-Bild (Kopf + Stuecke) darf nicht von Viewport-Bildern unterbrochen werden
 
             async def from_worker():
                 while True:
@@ -384,7 +386,14 @@ def view():
                     except Exception: continue
                     if m.get('t') == 'ready':
                         m['w'] = W; m['h'] = H; state['ready_at'] = time.time()
-                    await sock.send_text(json.dumps(m))
+                    if m.get('t') == 'hdframe':                          # 200-%-Standbild: Kopf, dann das Bild in Stuecken (<= 2 MiB je Nachricht)
+                        data = await reader.readexactly(int(m['n']))
+                        async with out_lock:
+                            state['hd_hold'] = True                     # bis zur naechsten Eingabe keine Viewport-Bilder mehr darueberlegen
+                            await sock.send_text(json.dumps(m))
+                            for i in range(0, len(data), 1000000): await sock.send_bytes(data[i:i + 1000000])
+                        continue
+                    async with out_lock: await sock.send_text(json.dumps(m))
                     if m.get('t') == 'error': return 'worker'
 
             async def grab():
@@ -413,6 +422,9 @@ def view():
                             if len(frame) < state['blank'] * 1.6 and time.time() - state['ready_at'] < 45: continue
                             state['live'] = True; state['input'] = time.time()
                             print('[view] first image %.1fs after ready, %.1fs after connect' % (time.time() - state['ready_at'], time.time() - t_start))
+                        now = time.time(); state['grabbed'] += 1
+                        if state['pose_t']:                              # Messung: Eingabe -> naechstes neues Bild auf dem Bildschirm
+                            state['lat'].append(now - state['pose_t']); state['pose_t'] = 0.0
                         state['latest'] = frame; fresh.set()
 
             async def push():
@@ -421,9 +433,9 @@ def view():
                     await fresh.wait(); fresh.clear()
                     while state['in_flight'] >= VIEW_IN_FLIGHT: await asyncio.sleep(0.004)
                     frame = state['latest']
-                    if frame is None: continue
+                    if frame is None or state['hd_hold']: continue
                     state['latest'] = None; state['in_flight'] += 1; state['frames'] += 1
-                    await sock.send_bytes(frame)
+                    async with out_lock: await sock.send_bytes(frame)
 
             async def from_client():
                 while True:
@@ -433,8 +445,9 @@ def view():
                     except Exception: continue
                     t = m.get('t')
                     if t == 'ack': state['in_flight'] = max(0, state['in_flight'] - 1)
-                    elif t == 'pose':
-                        state['input'] = time.time()
+                    elif t in ('pose', 'hd'):
+                        state['input'] = time.time(); state['hd_hold'] = False
+                        if t == 'pose' and not state['pose_t']: state['pose_t'] = state['input']
                         writer.write((json.dumps(m) + '\n').encode('utf-8')); await writer.drain()
                     elif t == 'stay': state['input'] = time.time()
                     elif t == 'quit': return 'client'
@@ -467,7 +480,10 @@ def view():
             if reason != 'client':
                 await bye(reason, {'idle': 'Stopped after inactivity.', 'limit': 'Session time limit reached.', 'worker': 'Blender stopped.',
                                    'ffmpeg': 'The video capture stopped.'}.get(reason, 'Something went wrong.'))
-            print('[view] session end: %s after %ds, %d frames' % (reason, time.time() - t_start, state['frames']))
+            lat = sorted(state['lat'])
+            print('[view] session end: %s after %ds, %d images sent of %d new on screen | input -> next image: n=%d median %.0f ms, p90 %.0f ms, max %.0f ms' % (
+                reason, time.time() - t_start, state['frames'], state['grabbed'], len(lat),
+                1000 * (lat[len(lat) // 2] if lat else 0), 1000 * (lat[int(len(lat) * 0.9)] if lat else 0), 1000 * (lat[-1] if lat else 0)))
         except WebSocketDisconnect:
             pass
         except Exception as e:

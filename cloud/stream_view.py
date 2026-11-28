@@ -9,22 +9,38 @@ Kamera-Lage bricht das laufende Bild sofort ab und zeigt sofort ein erstes, grob
 Stand verfeinert. Das Fenster liegt auf einem unsichtbaren Bildschirm; stream_app.py filmt diesen
 Bildschirm ab und schickt die Bilder an den Browser. Dieses Skript stellt nur die Szene ein und setzt
 die Kamera-Lagen, die der Browser schickt. Die Szene selbst bleibt unveraendert.
+
+Zusaetze:
+  - In Bewegung rechnet der Viewport mit groeberen Bildpunkten (MOVE_PIXEL), im Stand wieder fein.
+  - "200 %": steht der Blick, wird zusaetzlich ein Standbild in doppelter Aufloesung gerendert (klassischer
+    Rendervorgang, in kurzen Durchgaengen, die der Browser mittelt) und als eigenes Bild geschickt.
 """
-import bpy, sys, json, socket, select, time, math, traceback
+import bpy, sys, os, json, socket, select, time, math, traceback
 from mathutils import Matrix, Vector
 
 ARGS = sys.argv[sys.argv.index('--') + 1:]
 PORT, BLEND, WIN_W, WIN_H = int(ARGS[0]), ARGS[1], int(ARGS[2]), int(ARGS[3])
-SAMPLES = 256                 # so weit verfeinert sich das Standbild
+SAMPLES = 256                 # so weit verfeinert sich das Standbild im Viewport
+MOVE_PIXEL = os.environ.get('DH_MOVE_PIXEL', '1')     # Viewport-Pixelgroesse in Bewegung ('1' = keine Vergroeberung, '2', '4')
+MOVE_HOLD = 0.25              # so lange nach der letzten Eingabe gilt der Blick noch als "in Bewegung"
+HD_WAIT = 2.0                 # Sekunden Stillstand, bevor das 200-%-Bild beginnt
+HD_SPP = 128                  # Samples des 200-%-Bilds insgesamt (4 Bildpunkte je Bildschirmpunkt)
+HD_PASS = 0.7                 # ein Durchgang dauert etwa so lange (danach wird wieder auf Eingaben geschaut)
+HD_MAX_SIDE = 4096
+HD_MAX_PIXELS = 6000000
+HD_OUT = os.path.join('/dev/shm' if os.path.isdir('/dev/shm') else '/tmp', 'dh_hd.jpg')
 
 sock = socket.create_connection(('127.0.0.1', PORT))
 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 _buf = b''
-S = {'phase': 0, 'rv': None, 'area': None, 'pose': None}
+S = {'phase': 0, 'rv': None, 'pose': None, 'scene': None, 'ps': '1', 'last_pose_t': 0.0,
+     'hd': False, 'hd_h': 0, 'hd_job': None, 'hd_done': None, 'hd_warm': False, 'hd_cost': None, 'cam': None}
 
 
-def send(obj):
-    try: sock.sendall((json.dumps(obj) + '\n').encode('utf-8'))
+def send(obj, payload=None):
+    try:
+        data = (json.dumps(obj) + '\n').encode('utf-8')
+        sock.sendall(data + payload if payload else data)
     except Exception: pass
 
 
@@ -71,19 +87,112 @@ def quit_blender():
     bpy.ops.wm.quit_blender()
 
 
+def pause_viewport(on):
+    """Viewport-Rendern anhalten, solange das 200-%-Bild rechnet (sonst teilen sich beide die GPU)."""
+    if S.get('paused') == on or S['scene'] is None: return
+    try: S['scene'].cycles.preview_pause = on; S['paused'] = on
+    except Exception as e: print('[view] pause:', e, flush=True)
+
+
+def set_pixel(ps):
+    if S['ps'] == ps or S['scene'] is None: return
+    try: S['scene'].render.preview_pixel_size = ps; S['ps'] = ps
+    except Exception as e: print('[view] pixel size:', e, flush=True)
+
+
+# ---------------------------------------------------------------------------------------- 200-%-Standbild
+def hd_size():
+    k = 2.0 * S['hd_h'] / float(WIN_H) if S['hd_h'] else 2.0
+    k = max(1.0, min(k, HD_MAX_SIDE / float(WIN_W), HD_MAX_SIDE / float(WIN_H), math.sqrt(HD_MAX_PIXELS / float(WIN_W * WIN_H))))
+    return int(round(WIN_W * k / 2.0)) * 2, int(round(WIN_H * k / 2.0)) * 2
+
+
+def hd_render(w, h, spp, seed):
+    sc = S['scene']; r = sc.render
+    r.resolution_x = w; r.resolution_y = h; r.resolution_percentage = 100
+    sc.cycles.samples = int(spp); sc.cycles.seed = int(seed)
+    t = time.time()
+    bpy.ops.render.render('EXEC_DEFAULT', write_still=True)
+    with open(HD_OUT, 'rb') as f: data = f.read()
+    return data, time.time() - t
+
+
+def hd_setup():
+    """Einmalig: Einstellungen fuer den klassischen Rendervorgang (betrifft nur diesen, nicht den Viewport)."""
+    sc = S['scene']; r = sc.render; c = sc.cycles
+    r.use_persistent_data = True; r.use_compositing = False; r.use_sequencer = False; r.use_border = False; r.film_transparent = False
+    r.use_file_extension = False; r.filepath = HD_OUT
+    r.image_settings.file_format = 'JPEG'; r.image_settings.quality = 90; r.image_settings.color_mode = 'RGB'
+    c.use_adaptive_sampling = False; c.use_denoising = True
+    for k, v in (('denoiser', 'OPENIMAGEDENOISE'), ('denoising_use_gpu', True), ('denoising_prefilter', 'FAST')):
+        try: setattr(c, k, v)
+        except Exception: pass
+    try: bpy.context.preferences.view.render_display_type = 'NONE'
+    except Exception: pass
+
+
+def hd_warm():
+    """Der erste klassische Rendervorgang baut die Szene ein zweites Mal auf (dauert einmalig einige Sekunden)."""
+    if S['hd_warm']: return
+    send({'t': 'status', 'msg': 'Preparing 200 % ...', 'hd': 1})
+    t = time.time()
+    try:
+        hd_setup(); S['cam'].matrix_world = pose_matrix(S['pose'])
+        hd_render(64, 64, 1, 0); S['hd_warm'] = True
+        print('[view] 200%% ready after %.1fs' % (time.time() - t), flush=True)
+    except Exception as e:
+        print('[view] 200% warm-up failed:', traceback.format_exc()[-400:], flush=True)
+        S['hd'] = False; send({'t': 'status', 'msg': '200 % is not available: ' + str(e)[:120], 'hd': 0})
+
+
+def hd_step(now):
+    """Hoechstens EIN Durchgang je Aufruf, damit dazwischen Eingaben gelesen werden."""
+    job = S['hd_job']
+    if job is None:
+        key = json.dumps(S['pose'], sort_keys=True)
+        if S['hd_done'] == key or now - S['last_pose_t'] < HD_WAIT: return
+        w, h = hd_size()
+        cost = S['hd_cost'] or 1.2e-8                                        # Sekunden je Sample und Bildpunkt (wird nachgemessen)
+        spp = max(8, min(64, int(HD_PASS / (cost * w * h))))
+        n = int(math.ceil(HD_SPP / float(spp))); spp = int(math.ceil(HD_SPP / float(n)))
+        pause_viewport(True)
+        S['cam'].matrix_world = pose_matrix(S['pose'])
+        job = S['hd_job'] = {'key': key, 'w': w, 'h': h, 'spp': spp, 'n': n, 'k': 0, 'ms': 0.0}
+    job['k'] += 1
+    data, dt = hd_render(job['w'], job['h'], job['spp'], job['k'])
+    S['hd_cost'] = max(1e-10, dt - 0.08) / float(job['spp'] * job['w'] * job['h'])
+    job['ms'] += dt; last = job['k'] >= job['n']
+    send({'t': 'hdframe', 'n': len(data), 'w': job['w'], 'h': job['h'], 'spp': min(HD_SPP, job['k'] * job['spp']), 'acc': job['k'], 'of': job['n'],
+          'level': 2 if last else 1, 'levels': 2, 'ms': int(job['ms'] * 1000), 'q': 2}, data)
+    if last:
+        S['hd_done'] = job['key']; S['hd_job'] = None
+        print('[view] 200%% image %dx%d, %d passes of %d spp, %.1fs' % (job['w'], job['h'], job['n'], job['spp'], job['ms']), flush=True)
+
+
+# ---------------------------------------------------------------------------------------- Hauptschleife
 def pump():
     """Laeuft ~100-mal je Sekunde: Kamera-Lagen aus dem Browser uebernehmen."""
     try:
-        latest = None
+        latest = None; now = time.time()
         for m in poll():
             t = m.get('t')
             if t == 'quit': quit_blender(); return None
             if t == 'pose': latest = {k: float(m[k]) for k in ('x', 'y', 'z', 'yaw', 'pitch')}
+            elif t == 'hd':
+                S['hd'] = bool(m.get('on')); S['hd_h'] = int(max(240, min(4096, float(m.get('h') or WIN_H))))
+                S['hd_job'] = None; S['hd_done'] = None; pause_viewport(False)
+                if S['hd']: S['last_pose_t'] = now; hd_warm()
         if latest is not None and S['rv'] is not None:
-            S['pose'] = latest
+            S['pose'] = latest; S['last_pose_t'] = now; S['hd_job'] = None
+            pause_viewport(False)
+            set_pixel(MOVE_PIXEL)
             S['rv'].view_matrix = pose_matrix(latest).inverted()
+        elif S['rv'] is not None:
+            if S['ps'] != '1' and now - S['last_pose_t'] > MOVE_HOLD: set_pixel('1')        # Stand: wieder fein
+            if S['hd'] and S['hd_warm']: hd_step(now)
     except Exception:
-        print('[view] pump:', traceback.format_exc()[-400:], flush=True)
+        print('[view] pump:', traceback.format_exc()[-500:], flush=True)
+        S['hd_job'] = None
     return 0.01
 
 
@@ -91,7 +200,7 @@ def _step():
     ph = S['phase']; win, area, region = view()
     if ph == 0:
         if not area: raise RuntimeError('no 3D viewport')
-        sc = win.scene
+        sc = win.scene; S['scene'] = sc
         sc.render.engine = 'CYCLES'; gpu = 'CPU'
         try:
             prefs = bpy.context.preferences.addons['cycles'].preferences
@@ -122,29 +231,34 @@ def _step():
         base = cam.matrix_world.copy() if cam is not None else Matrix.Translation((0.0, -6.0, 1.6)) @ Matrix.Rotation(math.radians(90), 4, 'X')
         # Bildwinkel der Szenen-Kamera nachbilden. Der Viewport rechnet mit doppelter Sensorbreite (Zoom 2):
         # tan(halber Winkel der laengeren Kante) = 36 / lens.
-        large = 0.58
+        large = 0.58; clip = (0.1, 1000.0)
         if cam is not None and cam.data.type == 'PERSP':
             d = cam.data; a = region.width / float(region.height)
             if d.sensor_fit == 'VERTICAL': tv = d.sensor_height / (2.0 * d.lens); th = tv * a
             elif d.sensor_fit == 'HORIZONTAL' or a >= 1.0: th = d.sensor_width / (2.0 * d.lens); tv = th / a
             else: tv = d.sensor_width / (2.0 * d.lens); th = tv * a
-            large = max(th, tv)
-            space.clip_start = d.clip_start; space.clip_end = d.clip_end
+            large = max(th, tv); clip = (d.clip_start, d.clip_end)
+        space.clip_start, space.clip_end = clip
         space.lens = max(1.0, min(250.0, 36.0 / large))
+        # eigene Kamera mit demselben Bildwinkel fuer das 200-%-Standbild (die Szenen-Kamera bleibt unangetastet)
+        cd = bpy.data.cameras.new('DH_STREAM')
+        cd.sensor_fit = 'AUTO'; cd.sensor_width = 36.0; cd.lens = space.lens / 2.0; cd.clip_start, cd.clip_end = clip
+        hc = bpy.data.objects.new('DH_STREAM_CAM', cd); sc.collection.objects.link(hc); hc.matrix_world = base
+        sc.camera = hc; S['cam'] = hc
         rv.view_perspective = 'PERSP'; rv.view_matrix = base.inverted()
         try: space.overlay.show_overlays = False
         except Exception: pass
         try: space.show_gizmo = False
         except Exception: pass
         space.shading.type = 'RENDERED'
-        S['rv'] = rv; S['area'] = area
+        S['rv'] = rv
         f = (base.to_3x3() @ Vector((0.0, 0.0, -1.0))).normalized()
         pose = {'x': base.translation.x, 'y': base.translation.y, 'z': base.translation.z,
                 'yaw': math.atan2(f.y, f.x), 'pitch': math.asin(max(-1.0, min(1.0, f.z)))}
-        S['pose'] = pose
+        S['pose'] = pose; S['last_pose_t'] = time.time()
         send({'t': 'ready', 'pose': pose, 'gpu': S.get('gpu'), 'mode': 'viewport', 'w': region.width, 'h': region.height})
         send({'t': 'status', 'msg': 'Loading ray tracing (first image takes a moment) ...'})
-        print('[view] viewport %dx%d rendered, lens %.1f, %s' % (region.width, region.height, space.lens, S.get('gpu')), flush=True)
+        print('[view] viewport %dx%d rendered, lens %.1f, %s, move pixel %s' % (region.width, region.height, space.lens, S.get('gpu'), MOVE_PIXEL), flush=True)
         bpy.app.timers.register(pump, first_interval=0.05, persistent=True)
         return None
     return None
