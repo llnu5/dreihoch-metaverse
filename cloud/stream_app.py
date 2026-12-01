@@ -39,7 +39,7 @@ SUPABASE_URL = 'https://static.63.89.13.49.clients.your-server.de'
 # oeffentlicher (anon) Schluessel - derselbe wie im Viewer, nur zum Lesen der Projektzeile
 SUPABASE_ANON = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoiYW5vbiIsImlzcyI6InN1cGFiYXNlIiwiaWF0IjoxNzkyNDA2NDM4LCJleHAiOjE5NTAwODY0Mzh9.Muyz13I6F-ZRs3Waez3lGAEqtBjM41QZhumgr5A-CSY'
 
-VERSION = '65'         # wird im Browser neben der Seiten-Version angezeigt - bei jeder Aenderung an der Cloud hochzaehlen
+VERSION = '66'         # wird im Browser neben der Seiten-Version angezeigt - bei jeder Aenderung an der Cloud hochzaehlen
 IDLE_AFTER = 30        # Sekunden ohne Eingabe, bis der Countdown erscheint
 COUNTDOWN = 30         # Sekunden Countdown, danach wird beendet
 SESSION_MAX = 20 * 60  # laengste Sitzung

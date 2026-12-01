@@ -35,6 +35,7 @@
   @keyframes pulse { 50% { opacity:.3; transform:scale(.8); } }
   #title { position:fixed; left:16px; top:16px; padding:7px 13px; border-radius:99px; font-size:12.5px; font-weight:600; z-index:4; max-width:calc(50vw - 240px); min-width:60px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   #hud { position:fixed; left:16px; bottom:16px; padding:11px 14px; border-radius:16px; font-size:12px; color:var(--label2); line-height:1.7; z-index:4; }
+  #hud b { color:#fff; font-weight:600; }
   #hud kbd { display:inline-block; min-width:16px; padding:1px 5px; border-radius:5px; background:rgba(120,120,128,.36); color:#fff; font:600 11px var(--font); text-align:center; }
   @media (max-width: 900px) { #chip { top:58px; } #title { max-width: calc(100vw - 130px); } }
   #hd { position:fixed; right:16px; top:16px; height:32px; padding:0 13px; border-radius:99px; font:600 12.5px var(--font); color:var(--label2); cursor:pointer; z-index:4; display:none; }
@@ -68,13 +69,13 @@
 <body>
 <canvas id="view"></canvas>
 <!-- Versionsnummer: bei JEDER Aenderung an der Seite hochzaehlen (auch PAGE_VERSION unten) -->
-<div id="ver">v65</div>
+<div id="ver">v66</div>
 <div id="title" class="glass">Live from Blender</div>
 <div id="chip" class="glass"><span class="dot"></span><span id="chip-t">Moving</span><b id="chip-n"></b><i id="chip-bar"></i></div>
 <button id="fs" class="glass" type="button" title="Fullscreen" aria-label="Fullscreen"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></button>
 <div id="tele" class="closed" title="Connection and device info"><canvas id="tele-g" width="304" height="56"></canvas><div id="tele-l"></div><div id="tele-d"></div><div id="tele-gpu"></div></div>
 <button id="hd" class="glass" type="button" title="Render the still image at double resolution (sharper, takes longer)">200 %</button>
-<div id="hud" class="glass"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> move &nbsp; <kbd>Q</kbd><kbd>E</kbd> down / up<br>Drag = look around &nbsp; <kbd>1</kbd>–<kbd>4</kbd> speed &nbsp; <kbd>R</kbd> reset</div>
+<div id="hud" class="glass"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> move &nbsp; <kbd>Q</kbd><kbd>E</kbd> down / up<br>Drag = look around &nbsp; <kbd>1</kbd>–<kbd>4</kbd> speed &nbsp; <kbd>R</kbd> reset<br><kbd>Alt</kbd> + left = orbit &nbsp; middle = pan &nbsp; wheel = zoom<br><kbd>Ctrl</kbd> + wheel or <kbd>[</kbd> <kbd>]</kbd> = focal length <b id="hud-mm"></b></div>
 <div id="card" class="glass">
   <div class="spin" id="spin"></div>
   <h1 id="c-h">Starting …</h1>
@@ -89,7 +90,7 @@
 (() => {
   const pid = new URLSearchParams(location.search).get('p');
   const WS = window.STREAM_WS;
-  const PAGE_VERSION = '65';                 // sichtbar unten rechts; die Cloud meldet ihre eigene Nummer dazu
+  const PAGE_VERSION = '66';                 // sichtbar unten rechts; die Cloud meldet ihre eigene Nummer dazu
   // Zwei Wege: VP = Blender-Viewport wird abgefilmt (schnell, wie lokal); sonst ein Rendervorgang je Bild mit Ueberrand.
   const QS = location.search;
   const VP = !!window.STREAM_WS_VIEW && (/[?&]vp=1(&|$)/.test(QS) || (!!window.STREAM_VIEWPORT_DEFAULT && !/[?&]f12=1(&|$)/.test(QS)));
@@ -97,6 +98,21 @@
   let lastClose = '';
   let vview = null, pseq = 0, vq = 0, lastSendT = 0; const phist = new Map();     // Bildwinkel der Sitzung; gesendete Kamera-Lagen nach Nummer
   let hdPct = 0, hdFin = false, hdSpp = 0, hdQ = 1, hdSeenT = 0, hdNone = false, stKind = '', stText = '';
+  // Brennweite: 'lensBase' kommt von Blender (Ausgangswerte, Groesse des abgefilmten Ausschnitts, Ueberrand). Daraus folgen fuer jede
+  // Brennweite die Bildwinkel - dieselbe Formel wie apply_lens() in cloud/stream_view.py.
+  let lensBase = null;
+  function tang(mm) {
+    const b = lensBase; if (!b) return vview;
+    const th = b.th0 * b.mm0 / mm, tv = b.tv0 * b.mm0 / mm;
+    const sc = Math.min(b.cw / (2 * Math.tan(Math.min(1.4, Math.atan(th) + b.margin))), b.ch / (2 * Math.tan(Math.min(1.4, Math.atan(tv) + b.margin))));
+    return { th, tv, oth: b.cw / (2 * sc), otv: b.ch / (2 * sc) };
+  }
+  function setLens(mm) {
+    if (!pose || !lensBase) return;
+    pose.mm = Math.max(lensBase.min, Math.min(lensBase.max, mm));
+    const el = document.getElementById('hud-mm'); if (el) el.textContent = Math.round(pose.mm) + ' mm';
+    lastManual = performance.now(); draw(); touch(); stay();
+  }
   // Statusanzeige oben: 'moving' (orange) | 'refining' (blau, mit Fortschritt) | 'final' (gruen)
   function setStatus(kind, main, sub, pct) {
     const key = kind + '|' + main + '|' + sub + '|' + Math.round(pct || 0);
@@ -177,9 +193,9 @@
     gl.viewport(0, 0, cv.width, cv.height);
     let ith, itv, vth, vtv; const M = [1, 0, 0, 0, 1, 0, 0, 0, 1];
     if (m && m.oth && pose && typeof m.yaw === 'number') {
-      ith = m.oth; itv = m.otv; vth = m.th; vtv = m.tv;
+      ith = m.oth; itv = m.otv; const cur = (lensBase && pose.mm) ? tang(pose.mm) : m; vth = cur.th; vtv = cur.tv;
       // Abweichung vom Bild hoechstens so gross wie sein Ueberrand: lieber haengt der Blick kurz nach, als dass man ins Leere schaut
-      const mh = (Math.atan(m.oth) - Math.atan(m.th)) / Math.max(0.3, Math.cos(m.pitch)), mv = Math.atan(m.otv) - Math.atan(m.tv);
+      const mh = Math.max(0, Math.atan(m.oth) - Math.atan(vth)) / Math.max(0.3, Math.cos(m.pitch)), mv = Math.max(0, Math.atan(m.otv) - Math.atan(vtv));
       let dyw = pose.yaw - m.yaw; dyw = Math.atan2(Math.sin(dyw), Math.cos(dyw));
       const C = basis(m.yaw + Math.max(-mh, Math.min(mh, dyw)), m.pitch + Math.max(-mv, Math.min(mv, pose.pitch - m.pitch))), B = basis(m.yaw, m.pitch);
       for (let j = 0; j < 3; j++) for (let i = 0; i < 3; i++) M[j * 3 + i] = B[i][0] * C[j][0] + B[i][1] * C[j][1] + B[i][2] * C[j][2];
@@ -299,6 +315,7 @@
     const rows = [
       ['GPU ', (srv.gpu || '?').replace(' Blackwell Server Edition', '').replace('NVIDIA ', '') + (srv.region ? ' \u00b7 ' + srv.region : '')],
       ['VIEW', (lastView || '\u2013') + (lastStill ? ' \u2192 ' + lastStill : '')],
+      ['LENS', (pose && pose.mm ? Math.round(pose.mm) + ' mm' : '\u2013')],
       ['NET ', c ? ((c.effectiveType || c.type || '?') + (c.downlink ? ' \u00b7 ' + c.downlink + ' Mb/s' : '') + (c.saveData ? ' \u00b7 saver' : '')) : 'n/a'],
       ['DEV ', screen.width + '\u00d7' + screen.height + ' @' + (Math.round((window.devicePixelRatio || 1) * 10) / 10) + 'x' + (navigator.hardwareConcurrency ? ' \u00b7 ' + navigator.hardwareConcurrency + 'c' : '') + (navigator.deviceMemory ? ' \u00b7 ' + navigator.deviceMemory + 'GB' : '')],
       ['SYS ', os + (brName ? ' \u00b7 ' + brName : '')],
@@ -326,6 +343,7 @@
       if (k !== 'auto') { const a = gpuAvail === 'wait' ? 'wait' : (gpuAvail && gpuAvail[k] ? (gpuAvail[k].ok ? 'ok' : 'no') : ''); dot = '<em class="' + a + '"></em>'; }
       return '<span data-g="' + k + '"' + (k === gpuSel ? ' class="on"' : '') + '>' + dot + label + '</span>';
     }).join('') + '<span data-g="refresh" title="Check availability again">\u21bb</span>' +
+      (lensBase ? '<div style="flex-basis:100%;height:0"></div><span data-g="lens-">\u2212 lens</span><span data-g="lens0">' + Math.round((pose && pose.mm) || lensBase.mm0) + ' mm</span><span data-g="lens+">lens +</span>' : '') +
       (gpuNote && performance.now() - gpuNoteT < 90000 ? '<div style="flex-basis:100%;color:#ff9f0a;white-space:normal">' + gpuNote + '</div>' : '');
   }
   function gpuCheck(force) {
@@ -339,6 +357,7 @@
     const el = e.target.closest('span[data-g]'); if (!el) return;
     const g = el.getAttribute('data-g');
     if (g === 'refresh') { gpuCheck(true); return; }
+    if (g === 'lens-' || g === 'lens+' || g === 'lens0') { if (pose && lensBase) { setLens(g === 'lens0' ? lensBase.mm0 : pose.mm * (g === 'lens+' ? 1.12 : 1 / 1.12)); teleGpu(); } return; }
     if (g === gpuSel) return;
     gpuNote = ''; gpuSel = g; try { localStorage.setItem('dh_gpu', g); } catch (x) {}
     teleGpu(); connect();
@@ -347,9 +366,9 @@
 
   function sendPose() {
     if (!ws || ws.readyState !== 1 || !pose) return;
-    pseq++; phist.set(pseq, { yaw: pose.yaw, pitch: pose.pitch }); if (phist.size > 240) phist.delete(pseq - 240);
-    ws.send(JSON.stringify({ t: 'pose', x: pose.x, y: pose.y, z: pose.z, yaw: pose.yaw, pitch: pose.pitch, q: pseq, s: xr ? 'x' : (G && G.active ? 'g' : 'm') }));
-    dirty = false; sent = { yaw: pose.yaw, pitch: pose.pitch, x: pose.x, y: pose.y, z: pose.z };
+    pseq++; phist.set(pseq, { yaw: pose.yaw, pitch: pose.pitch, mm: pose.mm }); if (phist.size > 240) phist.delete(pseq - 240);
+    ws.send(JSON.stringify({ t: 'pose', x: pose.x, y: pose.y, z: pose.z, yaw: pose.yaw, pitch: pose.pitch, mm: pose.mm, q: pseq, s: xr ? 'x' : (G && G.active ? 'g' : 'm') }));
+    dirty = false; sent = { yaw: pose.yaw, pitch: pose.pitch, x: pose.x, y: pose.y, z: pose.z, mm: pose.mm };
     lastSendT = performance.now(); hdPct = 0; hdFin = false; hdSeenT = 0; hdNone = false;
   }
   function touch() {            // Kamera wurde veraendert -> gedrosselt senden
@@ -394,7 +413,7 @@
         accumulate(bmp, m.wt || 1, m.acc === 1);
         if (bmp.close) bmp.close();
         const old = frame && frame.img;
-        frame = { img: acc, m: (vview && typeof m.yaw === 'number') ? Object.assign({ yaw: m.yaw, pitch: m.pitch }, vview) : null }; draw();
+        frame = { img: acc, m: (vview && typeof m.yaw === 'number') ? Object.assign({ yaw: m.yaw, pitch: m.pitch }, m.view || vview) : null }; draw();
         if (gl && old && old !== acc && old.close) old.close();
         vfinal = true; vlast = performance.now(); lastStill = acc.width + '\u00d7' + acc.height;
         hdPct = 100 * m.spp / (m.total || m.spp); hdFin = m.level >= m.levels; hdSpp = m.spp; hdQ = m.q || 1; hdSeenT = vlast;
@@ -410,7 +429,7 @@
         if (!bmp || seq < vshown || sockNow !== ws) { if (bmp && bmp.close) bmp.close(); return; }
         vshown = seq;
         const ph = phist.get(q) || sent || pose;
-        const old = frame && frame.img; frame = { img: bmp, m: (vview && ph) ? Object.assign({ yaw: ph.yaw, pitch: ph.pitch }, vview) : null }; draw();
+        const old = frame && frame.img; frame = { img: bmp, m: (vview && ph) ? Object.assign({ yaw: ph.yaw, pitch: ph.pitch }, (lensBase && ph.mm) ? tang(ph.mm) : vview) : null }; draw();
         if (gl && old && old.close) old.close();
         lastView = bmp.width + '\u00d7' + bmp.height;
         const now = performance.now(); vlast = now; vtimes.push(now); while (vtimes.length && now - vtimes[0] > 1000) vtimes.shift();
@@ -446,7 +465,9 @@
       else if (m.t === 'hdframe') { hdMeta = m; hdParts = []; hdGot = 0; }
       else if (m.t === 'ready') { if (m.srv) document.getElementById('ver').textContent = 'v' + PAGE_VERSION + ' · cloud ' + m.srv; if (pose) sendPose(); else { pose = m.pose; sent = { yaw: pose.yaw, pitch: pose.pitch, x: pose.x, y: pose.y, z: pose.z }; }
         if (m.bounds) bounds = m.bounds; if (!home) home = Object.assign({}, m.pose);
-        vview = m.oth ? { th: m.th, tv: m.tv, oth: m.oth, otv: m.otv } : null; srv = { gpu: m.gpuname || m.gpu, region: m.region }; lastStill = ''; sendHd(); }      // nach Reconnect an alter Stelle weiter
+        vview = m.oth ? { th: m.th, tv: m.tv, oth: m.oth, otv: m.otv } : null; lensBase = m.lens || null;
+        if (lensBase) { if (!pose.mm) pose.mm = (m.pose && m.pose.mm) || lensBase.mm0; if (home && !home.mm) home.mm = lensBase.mm0; if (sent) sent.mm = sent.mm || pose.mm; const hm = document.getElementById('hud-mm'); if (hm) hm.textContent = Math.round(pose.mm) + ' mm'; }
+        srv = { gpu: m.gpuname || m.gpu, region: m.region }; lastStill = ''; sendHd(); }      // nach Reconnect an alter Stelle weiter
       else if (m.t === 'frame') meta = m;
       else if (m.t === 'idle') show('idle', 'Still there?', 'The cloud GPU shuts down to save costs.', m.left);
       else if (m.t === 'awake') show('live');
@@ -462,21 +483,67 @@
   }
 
   // ---- Steuerung (wie im Viewer: ziehen = umsehen, WASD = bewegen)
-  let dragging = false, px = 0, py = 0;
-  cv.addEventListener('pointerdown', (e) => { dragging = true; px = e.clientX; py = e.clientY; cv.setPointerCapture(e.pointerId); cv.classList.add('drag'); stay(); });
-  cv.addEventListener('pointerup', (e) => { dragging = false; cv.classList.remove('drag'); });
-  cv.addEventListener('pointermove', (e) => {
-    if (!dragging || !pose || state !== 'live') return;
-    const dYaw = -(e.clientX - px) * 0.0035;
-    if (G && G.active) { G.addYaw(dYaw); baseYaw += dYaw; }                    // Handy steuert den Blick: Wischen dreht den Raum weiter
-    else { pose.yaw += dYaw; pose.pitch = Math.max(-1.45, Math.min(1.45, pose.pitch - (e.clientY - py) * 0.0035)); lastManual = performance.now(); }
-    px = e.clientX; py = e.clientY;
+  // Maus wie in Unity:  ziehen (links/rechts) = umsehen  |  Alt + links = um einen Punkt vor der Kamera kreisen  |  mittlere Taste
+  // (oder Alt + mittlere) = verschieben  |  Alt + rechts = vor/zurueck  |  Mausrad = vor/zurueck  |  Strg + Mausrad = Brennweite.
+  // Handy: ein Finger = umsehen, zwei Finger auseinander/zusammen = Brennweite.
+  let dragging = false, px = 0, py = 0, dragMode = 'look', pivot = null, pivotD = 3.0;
+  const touches = new Map(); let pinch = null;
+  const axes = () => { const cy = Math.cos(pose.yaw), sy = Math.sin(pose.yaw), cp = Math.cos(pose.pitch), sp = Math.sin(pose.pitch);
+    return { f: [cp * cy, cp * sy, sp], r: [sy, -cy, 0], u: [-sp * cy, -sp * sy, cp] }; };
+  function moveBy(v, k) { pose.x += v[0] * k; pose.y += v[1] * k; pose.z += v[2] * k; if (xr && xr.base) { xr.base.x += v[0] * k; xr.base.y += v[1] * k; xr.base.z += v[2] * k; } }
+  cv.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'touch') {
+      touches.set(e.pointerId, [e.clientX, e.clientY]);
+      if (touches.size === 2 && pose && pose.mm) { const p = [...touches.values()]; pinch = { d: Math.hypot(p[0][0] - p[1][0], p[0][1] - p[1][1]) || 1, mm: pose.mm }; dragging = false; return; }
+    }
+    if (e.button === 1) e.preventDefault();
+    dragging = true; px = e.clientX; py = e.clientY;
+    dragMode = (e.button === 1) ? 'pan' : (e.altKey ? (e.button === 2 ? 'dolly' : 'orbit') : 'look');
+    if (dragMode === 'orbit' && pose) { const a = axes(); pivot = [pose.x + a.f[0] * pivotD, pose.y + a.f[1] * pivotD, pose.z + a.f[2] * pivotD]; }
+    try { cv.setPointerCapture(e.pointerId); } catch (x) {}
+    cv.classList.add('drag'); stay();
   });
+  const endDrag = (e) => { touches.delete(e.pointerId); if (touches.size < 2) pinch = null; dragging = false; cv.classList.remove('drag'); };
+  cv.addEventListener('pointerup', endDrag); cv.addEventListener('pointercancel', endDrag);
+  cv.addEventListener('pointermove', (e) => {
+    if (e.pointerType === 'touch' && touches.has(e.pointerId)) {
+      touches.set(e.pointerId, [e.clientX, e.clientY]);
+      if (pinch && touches.size === 2) { const p = [...touches.values()]; setLens(pinch.mm * (Math.hypot(p[0][0] - p[1][0], p[0][1] - p[1][1]) || 1) / pinch.d); return; }
+    }
+    if (!dragging || !pose || state !== 'live') return;
+    const dx = e.clientX - px, dy = e.clientY - py; px = e.clientX; py = e.clientY;
+    if (dragMode === 'look') {
+      const dYaw = -dx * 0.0035;
+      if (G && G.active) { G.addYaw(dYaw); baseYaw += dYaw; }                  // Handy steuert den Blick: Wischen dreht den Raum weiter
+      else { pose.yaw += dYaw; pose.pitch = Math.max(-1.45, Math.min(1.45, pose.pitch - dy * 0.0035)); lastManual = performance.now(); }
+      return;
+    }
+    if (dragMode === 'orbit' && pivot) {                                       // um den Punkt vor der Kamera kreisen
+      pose.yaw -= dx * 0.005; pose.pitch = Math.max(-1.45, Math.min(1.45, pose.pitch - dy * 0.005));
+      const a = axes(); pose.x = pivot[0] - a.f[0] * pivotD; pose.y = pivot[1] - a.f[1] * pivotD; pose.z = pivot[2] - a.f[2] * pivotD;
+      if (xr) xr.base = null;
+    } else if (dragMode === 'pan') {                                           // Bild "anfassen" und verschieben
+      const a = axes(), t = (lensBase && pose.mm) ? tang(pose.mm) : (vview || { th: 0.58 }), k = pivotD * 2 * t.th / Math.max(1, cv.clientWidth);
+      moveBy(a.r, -dx * k); moveBy(a.u, dy * k);
+    } else if (dragMode === 'dolly') {                                         // vor / zurueck
+      const a = axes(), k = (dx - dy) * 0.004 * Math.max(0.5, speed); moveBy(a.f, k); pivotD = Math.max(0.3, pivotD - k);
+    }
+    clampPose(); lastManual = performance.now(); touch();
+  });
+  cv.addEventListener('mousedown', (e) => { if (e.button === 1) e.preventDefault(); });      // kein Auto-Scroll auf der mittleren Taste
+  cv.addEventListener('wheel', (e) => {
+    e.preventDefault(); if (!pose || state !== 'live') return;
+    const d = e.deltaY * (e.deltaMode === 1 ? 33 : 1);
+    if (e.ctrlKey || e.metaKey) { if (pose.mm) setLens(pose.mm * Math.exp(-d * 0.0012)); return; }
+    const a = axes(), k = -d * 0.0022 * Math.max(0.5, speed); moveBy(a.f, k); pivotD = Math.max(0.3, pivotD - k);
+    clampPose(); lastManual = performance.now(); touch(); stay();
+  }, { passive: false });
   addEventListener('contextmenu', (e) => e.preventDefault());       // rechte Maustaste = umsehen, kein Browser-Menue
   addEventListener('keydown', (e) => {
     stay();
     const d = /^(?:Digit|Numpad)([1-4])$/.exec(e.code); if (d) { speed = SPEEDS[+d[1] - 1]; return; }
     if (e.code === 'KeyR' || e.code === 'Home') { goHome(); return; }
+    if ((e.code === 'BracketLeft' || e.code === 'BracketRight') && pose && pose.mm) { setLens(pose.mm * (e.code === 'BracketRight' ? 1.06 : 1 / 1.06)); return; }
     keys[e.code] = true;
   });
   addEventListener('keyup', (e) => { keys[e.code] = false; });
@@ -504,7 +571,7 @@
   // ---- Zurueck zur Startansicht (Handy: Haus-Knopf, Rechner: Taste R) und Begrenzung auf den Bereich des Modells
   function goHome() {
     if (!pose || !home) return;
-    Object.assign(pose, home);
+    Object.assign(pose, home); { const hm = document.getElementById('hud-mm'); if (hm && pose.mm) hm.textContent = Math.round(pose.mm) + ' mm'; }
     if (xr) xr.base = null;                                  // Raum-Modus: an der Startansicht neu verankern
     gyroAligned = false; gMoving = false; gAnchor = null;
     sendPose(); stay();
@@ -615,6 +682,7 @@
       const dev = Math.max(Math.abs(dy) * Math.cos(pose.pitch), Math.abs(pose.pitch - sent.pitch));
       const gyro = !!(G && G.active), wide = !!(frame && frame.m && frame.m.oth);
       const dpos = Math.hypot(pose.x - sent.x, pose.y - sent.y, pose.z - sent.z);
+      if (pose.mm && sent.mm && Math.abs(pose.mm - sent.mm) > 0.02) touch();
       if ((VP && gyro) || xr) {
         // Handy in der Hand zittert. Damit das Standbild fertig rechnen kann: aus dem Stand erst ab ~2 Grad (bzw. 5 cm) folgen,
         // in Bewegung fein folgen, und wieder "Stand", sobald sich 0,4 s lang kaum etwas getan hat (< ~0,7 Grad und < 1,5 cm).

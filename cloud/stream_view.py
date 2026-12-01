@@ -99,6 +99,21 @@ def scene_bounds(sc, start):
     return [round(v, 3) for v in out_lo + out_hi]
 
 
+def apply_lens(mm):
+    """Brennweite setzen (mm, bezogen auf die Szenen-Kamera). Der abgefilmte Ausschnitt (cw x ch) bleibt gleich; Bildwinkel des
+    Besuchers (th, tv) und des ganzen Bildes samt Ueberrand (oth, otv) folgen daraus. Der Browser rechnet dieselbe Formel."""
+    mm = max(S['mm_min'], min(S['mm_max'], float(mm)))
+    if S.get('mm') is not None and abs(mm - S['mm']) < 0.005: return
+    th = S['th0'] * S['mm0'] / mm; tv = S['tv0'] * S['mm0'] / mm
+    scale = min(S['cw'] / (2.0 * math.tan(min(1.4, math.atan(th) + MARGIN))), S['ch'] / (2.0 * math.tan(min(1.4, math.atan(tv) + MARGIN))))
+    oth = S['cw'] / (2.0 * scale); otv = S['ch'] / (2.0 * scale)
+    # Der Viewport fuellt das ganze Fenster und rechnet mit doppelter Sensorbreite (Zoom 2): der halbe Tangens seiner laengeren
+    # Kante ist 36 / lens.
+    S['space'].lens = max(1.0, min(250.0, 72.0 * scale / max(S['rw'], S['rh'])))
+    S['cam'].data.lens = 18.0 / max(oth, otv)                 # Kamera fuers Standbild: Bildwinkel des abgefilmten Ausschnitts
+    S.update(th=th, tv=tv, oth=oth, otv=otv, mm=mm)
+
+
 def pose_matrix(p):
     cy, sy, cp, sp = math.cos(p['yaw']), math.sin(p['yaw']), math.cos(p['pitch']), math.sin(p['pitch'])
     fwd = Vector((cp * cy, cp * sy, sp))
@@ -199,7 +214,8 @@ def hd_step(now):
         pause_viewport(True)
         S['cam'].matrix_world = pose_matrix(S['pose'])
         job = S['hd_job'] = {'key': key, 'w': size[0], 'h': size[1], 'k': 0, 'ms': 0.0, 'total': HD_SPP[S['hd_q']], 'q': S['hd_q'], 'done': 0, 'pq': S.get('pose_q', 0),
-                             'yaw': S['pose']['yaw'], 'pitch': S['pose']['pitch']}
+                             'yaw': S['pose']['yaw'], 'pitch': S['pose']['pitch'],
+                             'view': {'th': round(S['th'], 5), 'tv': round(S['tv'], 5), 'oth': round(S['oth'], 5), 'otv': round(S['otv'], 5)}}
     job['k'] += 1
     cost = S['hd_cost'] or 2.5e-8                                            # Sekunden je Sample und Bildpunkt (wird nachgemessen)
     budget = HD_PASS if job['k'] <= HD_FAST_PASSES else HD_PASS_LATE
@@ -214,7 +230,7 @@ def hd_step(now):
     S['hd_cost'] = max(1e-10, dt - 0.08) / float(spp * job['w'] * job['h'])
     job['ms'] += dt; job['done'] += spp; last = job['done'] >= job['total']
     send({'t': 'hdframe', 'n': len(data), 'w': job['w'], 'h': job['h'], 'spp': job['done'], 'total': job['total'], 'wt': spp, 'acc': job['k'],
-          'level': 2 if last else 1, 'levels': 2, 'ms': int(job['ms'] * 1000), 'q': job['q'], 'yaw': job['yaw'], 'pitch': job['pitch'], 'pq': job['pq']}, data)
+          'level': 2 if last else 1, 'levels': 2, 'ms': int(job['ms'] * 1000), 'q': job['q'], 'yaw': job['yaw'], 'pitch': job['pitch'], 'pq': job['pq'], 'view': job['view']}, data)
     if last:
         S['hd_done'] = job['key']; S['hd_job'] = None
         print('[view] still %dx%d (%d00%%), %d spp in %d passes, %.1fs' % (job['w'], job['h'], job['q'], job['total'], job['k'], job['ms']), flush=True)
@@ -228,12 +244,16 @@ def pump():
         for m in poll():
             t = m.get('t')
             if t == 'quit': quit_blender(); return None
-            if t == 'pose': latest = {k: float(m[k]) for k in ('x', 'y', 'z', 'yaw', 'pitch')}; S['pose_q_in'] = int(m.get('q') or 0)
+            if t == 'pose':
+                latest = {k: float(m[k]) for k in ('x', 'y', 'z', 'yaw', 'pitch')}; S['pose_q_in'] = int(m.get('q') or 0)
+                try: latest['mm'] = float(m['mm']) if m.get('mm') else S['mm']
+                except Exception: latest['mm'] = S['mm']
             elif t == 'hd':
                 S['hd'] = True; S['hd_q'] = 2 if m.get('on') else 1; S['hd_h'] = int(max(240, min(4096, float(m.get('h') or VH))))
                 S['hd_job'] = None; S['hd_done'] = None; pause_viewport(False)
                 S['last_pose_t'] = now - 0.5
         if latest is not None and S['rv'] is not None:
+            apply_lens(latest['mm']); latest['mm'] = S['mm']
             S['pose'] = latest; S['pose_q'] = S.get('pose_q_in', 0); S['last_pose_t'] = now; S['hd_job'] = None
             pause_viewport(False)
             set_pixel(MOVE_PIXEL)
@@ -310,17 +330,19 @@ def _step():
         oth = math.tan(min(1.4, math.atan(th) + MARGIN)); otv = math.tan(min(1.4, math.atan(tv) + MARGIN))
         scale = min(region.width / (2.0 * oth), region.height / (2.0 * otv))           # Bildpunkte je Tangens-Einheit
         cw = max(64, int(oth * scale) * 2); ch = max(64, int(otv * scale) * 2)
-        oth = cw / (2.0 * scale); otv = ch / (2.0 * scale)
-        S.update(th=th, tv=tv, oth=oth, otv=otv, cw=cw, ch=ch)
         cap = [int((region.width - cw) / 4) * 2, int((region.height - ch) / 4) * 2, cw, ch]
-        # Der Viewport fuellt das ganze Fenster und rechnet mit doppelter Sensorbreite (Zoom 2): der halbe Tangens seiner
-        # laengeren Kante ist 36 / lens.
-        space.lens = max(1.0, min(250.0, 72.0 * scale / max(region.width, region.height)))
-        # eigene Kamera mit demselben Bildwinkel fuer das 200-%-Standbild (die Szenen-Kamera bleibt unangetastet)
+        # eigene Kamera mit demselben Bildwinkel fuers scharfe Standbild (die Szenen-Kamera bleibt unangetastet)
         cd = bpy.data.cameras.new('DH_STREAM')
-        cd.sensor_fit = 'AUTO'; cd.sensor_width = 36.0; cd.lens = 18.0 / max(oth, otv); cd.clip_start, cd.clip_end = clip      # Bildwinkel des abgefilmten Ausschnitts
+        cd.sensor_fit = 'AUTO'; cd.sensor_width = 36.0; cd.clip_start, cd.clip_end = clip
         hc = bpy.data.objects.new('DH_STREAM_CAM', cd); sc.collection.objects.link(hc); hc.matrix_world = base
         sc.camera = hc; S['cam'] = hc
+        # Brennweite: Ausgangswert ist die der Szenen-Kamera; der Besucher kann sie aendern (apply_lens)
+        mm0 = float(cam.data.lens) if (cam is not None and cam.data.type == 'PERSP') else 31.0
+        S.update(th0=th, tv0=tv, mm0=mm0, cw=cw, ch=ch, rw=region.width, rh=region.height, space=space, mm=None)
+        # Grenzen: der Viewport kennt Linsen von 1 bis 250 (das entspricht hier etwa dem Faktor unten)
+        S['mm_min'] = max(8.0, mm0 * 0.3); S['mm_max'] = min(200.0, mm0 * 250.0 / max(1.0, 72.0 * scale / max(region.width, region.height)) * 0.95)
+        apply_lens(mm0)
+        th, tv, oth, otv = S['th'], S['tv'], S['oth'], S['otv']
         rv.view_perspective = 'PERSP'; rv.view_matrix = base.inverted()
         try: space.overlay.show_overlays = False
         except Exception: pass
@@ -332,12 +354,14 @@ def _step():
         f = (base.to_3x3() @ Vector((0.0, 0.0, -1.0))).normalized()
         pose = {'x': base.translation.x, 'y': base.translation.y, 'z': base.translation.z,
                 'yaw': math.atan2(f.y, f.x), 'pitch': math.asin(max(-1.0, min(1.0, f.z)))}
+        pose['mm'] = S['mm']
         S['pose'] = pose; S['last_pose_t'] = time.time()
         try: bounds = scene_bounds(sc, (pose['x'], pose['y'], pose['z']))
         except Exception as e: bounds = None; print('[view] bounds:', e, flush=True)
         print('[view] bounds', bounds, flush=True)
         send({'t': 'ready', 'pose': pose, 'gpu': S.get('gpu'), 'mode': 'viewport', 'w': cw, 'h': ch, 'bounds': bounds, 'cap': cap,
-              'th': round(th, 5), 'tv': round(tv, 5), 'oth': round(oth, 5), 'otv': round(otv, 5)})
+              'th': round(th, 5), 'tv': round(tv, 5), 'oth': round(oth, 5), 'otv': round(otv, 5),
+              'lens': {'mm0': mm0, 'th0': S['th0'], 'tv0': S['tv0'], 'cw': cw, 'ch': ch, 'margin': MARGIN, 'min': round(S['mm_min'], 1), 'max': round(S['mm_max'], 1)}})
         print('[view] viewport %dx%d rendered, picture %dx%d incl. %.1f deg margin, lens %.1f, %s' % (region.width, region.height, cw, ch, math.degrees(MARGIN), space.lens, S.get('gpu')), flush=True)
         bpy.app.timers.register(pump, first_interval=0.05, persistent=True)
         return None
