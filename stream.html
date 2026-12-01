@@ -45,6 +45,7 @@
   #fs svg { width:15px; height:15px; }
   body.has-fs #fs { display:flex; }
   body.has-fs #hd { right:56px; }
+  @media (max-width: 900px) { body.has-fs #title { max-width: calc(100vw - 172px); } }      /* Platz fuer beide Knoepfe rechts */
   #tele { position:fixed; right:10px; bottom:calc(22px + env(safe-area-inset-bottom,0px)); z-index:5; width:168px; box-sizing:border-box; padding:6px 8px 7px; border-radius:10px;
     background:rgba(6,11,17,.56); border:1px solid rgba(100,210,255,.22); -webkit-backdrop-filter:blur(10px); backdrop-filter:blur(10px);
     font:500 9.5px/1.55 ui-monospace,"SF Mono",Menlo,Consolas,monospace; color:rgba(190,235,255,.84); letter-spacing:.2px; cursor:pointer; display:none;
@@ -67,7 +68,7 @@
 <body>
 <canvas id="view"></canvas>
 <!-- Versionsnummer: bei JEDER Aenderung an der Seite hochzaehlen (auch PAGE_VERSION unten) -->
-<div id="ver">v63</div>
+<div id="ver">v64</div>
 <div id="title" class="glass">Live from Blender</div>
 <div id="chip" class="glass"><span class="dot"></span><span id="chip-t">Moving</span><b id="chip-n"></b><i id="chip-bar"></i></div>
 <button id="fs" class="glass" type="button" title="Fullscreen" aria-label="Fullscreen"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></button>
@@ -88,7 +89,7 @@
 (() => {
   const pid = new URLSearchParams(location.search).get('p');
   const WS = window.STREAM_WS;
-  const PAGE_VERSION = '63';                 // sichtbar unten rechts; die Cloud meldet ihre eigene Nummer dazu
+  const PAGE_VERSION = '64';                 // sichtbar unten rechts; die Cloud meldet ihre eigene Nummer dazu
   // Zwei Wege: VP = Blender-Viewport wird abgefilmt (schnell, wie lokal); sonst ein Rendervorgang je Bild mit Ueberrand.
   const QS = location.search;
   const VP = !!window.STREAM_WS_VIEW && (/[?&]vp=1(&|$)/.test(QS) || (!!window.STREAM_VIEWPORT_DEFAULT && !/[?&]f12=1(&|$)/.test(QS)));
