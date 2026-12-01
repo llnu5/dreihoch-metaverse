@@ -39,7 +39,7 @@ SUPABASE_URL = 'https://static.63.89.13.49.clients.your-server.de'
 # oeffentlicher (anon) Schluessel - derselbe wie im Viewer, nur zum Lesen der Projektzeile
 SUPABASE_ANON = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoiYW5vbiIsImlzcyI6InN1cGFiYXNlIiwiaWF0IjoxNzkyNDA2NDM4LCJleHAiOjE5NTAwODY0Mzh9.Muyz13I6F-ZRs3Waez3lGAEqtBjM41QZhumgr5A-CSY'
 
-VERSION = '63'         # wird im Browser neben der Seiten-Version angezeigt - bei jeder Aenderung an der Cloud hochzaehlen
+VERSION = '65'         # wird im Browser neben der Seiten-Version angezeigt - bei jeder Aenderung an der Cloud hochzaehlen
 IDLE_AFTER = 30        # Sekunden ohne Eingabe, bis der Countdown erscheint
 COUNTDOWN = 30         # Sekunden Countdown, danach wird beendet
 SESSION_MAX = 20 * 60  # laengste Sitzung
@@ -609,21 +609,26 @@ probe_image = modal.Image.debian_slim(python_version='3.11')
 gpu_avail = modal.Dict.from_name('dreihoch-gpu-avail', create_if_missing=True)
 
 
+# dieselben Auflagen wie der Stream: nur dann heisst "frei" auch, dass der Stream diese Karte bekommt
+# (gemessen 2026-12-01: L40S ohne Auflagen 75 s nicht zu bekommen, mit Standort eu/us + 8 Kernen + 24 GB nach 8 s)
+PROBE_KW = dict(region=REGION, cpu=8.0, memory=24576)
+
+
 def _gpu_probe():
     import subprocess
     name = subprocess.check_output(['nvidia-smi', '--query-gpu=name', '--format=csv,noheader'], timeout=10).decode().strip()
     return {'gpu': name, 'region': os.environ.get('MODAL_REGION')}
 
 
-@app.function(image=probe_image, gpu='RTX-PRO-6000', timeout=40, max_containers=1)
+@app.function(image=probe_image, gpu='RTX-PRO-6000', timeout=40, max_containers=1, **PROBE_KW)
 def probe_pro(): return _gpu_probe()
 
 
-@app.function(image=probe_image, gpu='L40S', timeout=40, max_containers=1)
+@app.function(image=probe_image, gpu='L40S', timeout=40, max_containers=1, **PROBE_KW)
 def probe_l40s(): return _gpu_probe()
 
 
-@app.function(image=probe_image, gpu='A10', timeout=40, max_containers=1)
+@app.function(image=probe_image, gpu='A10', timeout=40, max_containers=1, **PROBE_KW)
 def probe_a10(): return _gpu_probe()
 
 

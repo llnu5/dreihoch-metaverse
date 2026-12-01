@@ -68,7 +68,7 @@
 <body>
 <canvas id="view"></canvas>
 <!-- Versionsnummer: bei JEDER Aenderung an der Seite hochzaehlen (auch PAGE_VERSION unten) -->
-<div id="ver">v64</div>
+<div id="ver">v65</div>
 <div id="title" class="glass">Live from Blender</div>
 <div id="chip" class="glass"><span class="dot"></span><span id="chip-t">Moving</span><b id="chip-n"></b><i id="chip-bar"></i></div>
 <button id="fs" class="glass" type="button" title="Fullscreen" aria-label="Fullscreen"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></button>
@@ -89,7 +89,7 @@
 (() => {
   const pid = new URLSearchParams(location.search).get('p');
   const WS = window.STREAM_WS;
-  const PAGE_VERSION = '64';                 // sichtbar unten rechts; die Cloud meldet ihre eigene Nummer dazu
+  const PAGE_VERSION = '65';                 // sichtbar unten rechts; die Cloud meldet ihre eigene Nummer dazu
   // Zwei Wege: VP = Blender-Viewport wird abgefilmt (schnell, wie lokal); sonst ein Rendervorgang je Bild mit Ueberrand.
   const QS = location.search;
   const VP = !!window.STREAM_WS_VIEW && (/[?&]vp=1(&|$)/.test(QS) || (!!window.STREAM_VIEWPORT_DEFAULT && !/[?&]f12=1(&|$)/.test(QS)));
@@ -312,7 +312,7 @@
   // Ob ein Typ gerade frei ist, prueft eine kleine Probe in der Cloud (beim Aufklappen der Anzeige, hoechstens alle 45 s).
   const GPUS = [['auto', 'AUTO'], ['pro', 'PRO 6000'], ['l40s', 'L40S'], ['a10', 'A10']];
   const teleG = document.getElementById('tele-gpu');
-  let gpuSel = 'auto', gpuAvail = null, gpuAvailT = 0, gpuFallbackT = null;
+  let gpuSel = 'auto', gpuAvail = null, gpuAvailT = 0, gpuFallbackT = null, gpuNote = '', gpuNoteT = 0;
   try { const g = localStorage.getItem('dh_gpu'); if (g && window.STREAM_WS_GPU && window.STREAM_WS_GPU[g]) gpuSel = g; } catch (e) {}
   function wsUrl() {
     if (!VP) return WS;
@@ -325,7 +325,8 @@
       let dot = '';
       if (k !== 'auto') { const a = gpuAvail === 'wait' ? 'wait' : (gpuAvail && gpuAvail[k] ? (gpuAvail[k].ok ? 'ok' : 'no') : ''); dot = '<em class="' + a + '"></em>'; }
       return '<span data-g="' + k + '"' + (k === gpuSel ? ' class="on"' : '') + '>' + dot + label + '</span>';
-    }).join('') + '<span data-g="refresh" title="Check availability again">\u21bb</span>';
+    }).join('') + '<span data-g="refresh" title="Check availability again">\u21bb</span>' +
+      (gpuNote && performance.now() - gpuNoteT < 90000 ? '<div style="flex-basis:100%;color:#ff9f0a;white-space:normal">' + gpuNote + '</div>' : '');
   }
   function gpuCheck(force) {
     if (!VP || !window.STREAM_GPU_CHECK) return;
@@ -339,7 +340,7 @@
     const g = el.getAttribute('data-g');
     if (g === 'refresh') { gpuCheck(true); return; }
     if (g === gpuSel) return;
-    gpuSel = g; try { localStorage.setItem('dh_gpu', g); } catch (x) {}
+    gpuNote = ''; gpuSel = g; try { localStorage.setItem('dh_gpu', g); } catch (x) {}
     teleGpu(); connect();
   });
   teleGpu();
@@ -372,9 +373,11 @@
     if (VP && gpuSel !== 'auto') gpuFallbackT = setTimeout(() => {
       if (mine !== attempt || state !== 'connecting' || gotStatus) return;
       const was = (GPUS.find((g) => g[0] === gpuSel) || ['', gpuSel])[1];
-      gpuSel = 'auto'; teleGpu(); connect();
+      gpuSel = 'auto'; try { localStorage.setItem('dh_gpu', 'auto'); } catch (x) {}
+      gpuNote = was + ' was not free \u2013 using the next free card'; gpuNoteT = performance.now();     // steht danach in der Info-Anzeige
+      tele.classList.remove('closed'); teleGpu(); connect();
       cP.textContent = 'No ' + was + ' free right now \u2013 taking the next available card \u2026';
-    }, 20000);
+    }, 40000);
     sessA = cv.width / cv.height; vseq = 0; vshown = 0; vtimes = [];
     ws.binaryType = 'blob';
     ws.onopen = () => sendScreen();
