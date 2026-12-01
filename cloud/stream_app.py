@@ -28,22 +28,30 @@ BLENDER_URL = 'https://download.blender.org/release/Blender%s/blender-%s-linux-x
 # RTX PRO 6000 (Blackwell): in Cycles/OptiX rund doppelt so schnell wie die L40S (Blender Open Data 4.5: ~15500 zu ~7800-9300)
 # bei 1,55-fachem Preis. H100/H200/A100 sind fuer Cycles langsamer UND teurer (keine RT-Kerne).
 # In Europa sind RTX PRO 6000 zeitweise knapp (Zuteilung > 1 min) -> Liste = Reihenfolge der Wahl, die L40S ist der Rueckfall.
-GPU = [g.strip() for g in os.environ.get('DH_GPU', 'RTX-PRO-6000,L40S').split(',') if g.strip()]
+# Am 2026-12-01 gab Modal 90 s lang weder RTX PRO 6000 noch L40S heraus, A10 und A100 aber nach 8-9 s. Mit der laengeren
+# Liste kam jedes Mal nach 3-5 s eine Karte (mal RTX PRO 6000, mal L40S, mal A10). A10 (24 GB) und A100 sind fuer Cycles
+# etwa halb so schnell wie die L40S - das Standbild braucht dann laenger, die Bewegung haengt ohnehin am Fenster, nicht an der Karte.
+# (A100 nicht in der Liste: teurer als die L40S und fuer Cycles langsamer.)
+# Achtung: jeder Kartentyp baut beim ALLERERSTEN Start seine Raytracing-Kernels (1-3 min, danach im Volume /cache/optix).
+# Eine Sitzung muss dafuer bis zum ersten Bild durchlaufen - nach einem neuen Kartentyp also einmal selbst vorwaermen.
+GPU = [g.strip() for g in os.environ.get('DH_GPU', 'RTX-PRO-6000,L40S,A10').split(',') if g.strip()]
 SUPABASE_URL = 'https://static.63.89.13.49.clients.your-server.de'
 # oeffentlicher (anon) Schluessel - derselbe wie im Viewer, nur zum Lesen der Projektzeile
 SUPABASE_ANON = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoiYW5vbiIsImlzcyI6InN1cGFiYXNlIiwiaWF0IjoxNzkyNDA2NDM4LCJleHAiOjE5NTAwODY0Mzh9.Muyz13I6F-ZRs3Waez3lGAEqtBjM41QZhumgr5A-CSY'
 
-VERSION = '57'         # wird im Browser neben der Seiten-Version angezeigt - bei jeder Aenderung an der Cloud hochzaehlen
+VERSION = '63'         # wird im Browser neben der Seiten-Version angezeigt - bei jeder Aenderung an der Cloud hochzaehlen
 IDLE_AFTER = 30        # Sekunden ohne Eingabe, bis der Countdown erscheint
 COUNTDOWN = 30         # Sekunden Countdown, danach wird beendet
 SESSION_MAX = 20 * 60  # laengste Sitzung
-MAX_VIEWERS = 2        # gleichzeitig laufende GPUs
+MAX_VIEWERS = 4        # gleichzeitig laufende GPUs
 # Standort: am 2026-11-27 getestet - mit region='eu' teilt Modal zeitweise GAR KEINE GPU zu (150 s gewartet,
 # L40S wie RTX PRO 6000, auch mit Rueckfall-Liste), ohne Vorgabe startet sie in 2-3 s (landet meist in us-east).
 # Deshalb Standort frei; mit DH_REGION=eu beim Deploy laesst sich Europa erzwingen (Aufschlag 1,15x).
 # routing_region (Datenverkehr ueber Dublin, kostenlos) laesst sich nur beim ERSTEN Deploy einer Funktion
 # setzen - zum Aendern die Funktion umbenennen (das aendert die Adresse in config.js).
-REGION = os.environ.get('DH_REGION', '') or None
+# 2026-12-01: ohne Vorgabe landete eine Karte in Japan (ap-northeast, 350 ms Laufzeit). Deshalb Europa ODER USA
+# (zusammen genug Karten: im Test 2-4 s bis zur Zuteilung; Aufschlag 1,15x). DH_REGION= leer hebt die Vorgabe auf.
+REGION = [r.strip() for r in os.environ.get('DH_REGION', 'eu,us').split(',') if r.strip()] or None
 ROUTING = 'eu-west'
 
 HERE = Path(__file__).resolve().parent
@@ -264,10 +272,7 @@ view_image = (
 )
 
 
-@app.function(image=view_image, gpu=GPU, cpu=8.0, memory=24576, timeout=SESSION_MAX + 300, scaledown_window=5,
-              max_containers=MAX_VIEWERS, volumes={'/cache': cache}, region=REGION, routing_region=ROUTING)
-@modal.asgi_app()
-def view():
+def view_app():
     import asyncio, collections, json, subprocess, time, urllib.request
     from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
@@ -409,7 +414,8 @@ def view():
                     try: m = json.loads(line.decode('utf-8'))
                     except Exception: continue
                     if m.get('t') == 'ready':
-                        m['srv'] = VERSION; state['cap'] = m.get('cap') or [X0, Y0, VW, VH]; state['ready_at'] = time.time()
+                        m['srv'] = VERSION; m['gpuname'] = name; m['region'] = os.environ.get('MODAL_REGION') or ''
+                        state['cap'] = m.get('cap') or [X0, Y0, VW, VH]; state['ready_at'] = time.time()
                     if m.get('t') == 'hdframe':                          # 200-%-Standbild: Kopf, dann das Bild in Stuecken (<= 2 MiB je Nachricht)
                         data = await reader.readexactly(int(m['n']))
                         if m.get('pq') is not None and m['pq'] != state.get('last_q', 0): continue     # gehoert zu einer aelteren Kamera-Lage
@@ -498,6 +504,8 @@ def view():
                         if t == 'pose' and not state['pose_t']: state['pose_t'] = state['input']
                         writer.write((json.dumps(m) + '\n').encode('utf-8')); await writer.drain()
                     elif t == 'stay': state['input'] = time.time()
+                    elif t == 'ping':                                    # Laufzeit-Messung fuer die Info-Anzeige (zaehlt nicht als Eingabe)
+                        async with out_lock: await sock.send_text(json.dumps({'t': 'pong', 'c': m.get('c')}))
                     elif t == 'quit': return 'client'
 
             async def watchdog():
@@ -509,11 +517,16 @@ def view():
                     if state['in_flight'] >= VIEW_IN_FLIGHT and state.get('stuck', 0) > 3: state['in_flight'] = 0     # Bestaetigungen verloren
                     state['stuck'] = state.get('stuck', 0) + 1 if state['in_flight'] >= VIEW_IN_FLIGHT else 0
                     if not state['live']:                                       # laedt noch
-                        if state['ready_at'] and now - state['ready_at'] > 25 and state.get('held'):
+                        wait = now - state['ready_at'] if state['ready_at'] else 0
+                        if wait > 20 and not state.get('told'):
+                            # dauert laenger als sonst: dieser Kartentyp baut gerade zum ersten Mal seine Raytracing-Kernels
+                            state['told'] = True
+                            async with out_lock: await sock.send_text(json.dumps({'t': 'status', 'msg': 'Preparing ray tracing for this graphics card (first time only, 1–3 minutes) ...'}))
+                        if wait > 300 and state.get('held'):
                             state['live'] = True; state['input'] = now          # Notbremse: zeigen, was da ist
                             state['latest'] = (state['held'], 0); fresh.set()
                             if state.get('pending_hd'): writer.write((json.dumps(state.pop('pending_hd')) + chr(10)).encode('utf-8'))
-                            print('[view] first image forced after 25s')
+                            print('[view] first image forced after 300s')
                         continue
                     idle = now - state['input']
                     if idle >= IDLE_AFTER:
@@ -556,5 +569,100 @@ def view():
             except Exception: pass
             try: await loop.run_in_executor(None, cache.commit)               # OptiX-Kernel-Cache behalten
             except Exception: pass
+
+    return web
+
+
+# Derselbe Viewport-Stream unter mehreren Adressen: "view" nimmt die naechste freie Karte aus der Liste GPU,
+# die anderen genau einen Kartentyp (der Besucher kann in der Info-Anzeige waehlen).
+VIEW_KW = dict(image=view_image, cpu=8.0, memory=24576, timeout=SESSION_MAX + 300, scaledown_window=5,
+               max_containers=MAX_VIEWERS, volumes={'/cache': cache}, region=REGION, routing_region=ROUTING)
+
+
+@app.function(gpu=GPU, **VIEW_KW)
+@modal.asgi_app()
+def view():
+    return view_app()
+
+
+@app.function(gpu='RTX-PRO-6000', **VIEW_KW)
+@modal.asgi_app()
+def view_pro():
+    return view_app()
+
+
+@app.function(gpu='L40S', **VIEW_KW)
+@modal.asgi_app()
+def view_l40s():
+    return view_app()
+
+
+@app.function(gpu='A10', **VIEW_KW)
+@modal.asgi_app()
+def view_a10():
+    return view_app()
+
+
+# ---- Verfuegbarkeit: Modal bietet dafuer keine Abfrage. Deshalb je Kartentyp eine winzige Probe-Funktion; startet sie
+# innerhalb weniger Sekunden, ist der Typ gerade frei. Das Ergebnis gilt 45 s fuer alle (jede Probe kostet ein paar Sekunden GPU).
+probe_image = modal.Image.debian_slim(python_version='3.11')
+gpu_avail = modal.Dict.from_name('dreihoch-gpu-avail', create_if_missing=True)
+
+
+def _gpu_probe():
+    import subprocess
+    name = subprocess.check_output(['nvidia-smi', '--query-gpu=name', '--format=csv,noheader'], timeout=10).decode().strip()
+    return {'gpu': name, 'region': os.environ.get('MODAL_REGION')}
+
+
+@app.function(image=probe_image, gpu='RTX-PRO-6000', timeout=40, max_containers=1)
+def probe_pro(): return _gpu_probe()
+
+
+@app.function(image=probe_image, gpu='L40S', timeout=40, max_containers=1)
+def probe_l40s(): return _gpu_probe()
+
+
+@app.function(image=probe_image, gpu='A10', timeout=40, max_containers=1)
+def probe_a10(): return _gpu_probe()
+
+
+@app.function(image=probe_image.pip_install('fastapi[standard]'), max_containers=2, timeout=60, routing_region=ROUTING)
+@modal.asgi_app()
+def gpus():
+    import asyncio, time
+    from fastapi import FastAPI
+    from fastapi.middleware.cors import CORSMiddleware
+
+    web = FastAPI(title='Dreihoch GPU availability')
+    web.add_middleware(CORSMiddleware, allow_origins=['*'], allow_methods=['GET'])
+    probes = {'pro': probe_pro, 'l40s': probe_l40s, 'a10': probe_a10}
+    WAIT = 9.0
+
+    @web.get('/')
+    async def check():
+        try: last = await gpu_avail.get.aio('last')
+        except Exception: last = None
+        if last and time.time() - last['t'] < 45: return dict(last, age=round(time.time() - last['t']))
+        t0 = time.time(); out = {k: {'ok': False} for k in probes}; pending = {}
+        for k, f in probes.items():
+            try: pending[k] = await f.spawn.aio()
+            except Exception as e: out[k]['err'] = repr(e)[:80]
+        while pending and time.time() - t0 < WAIT:
+            for k, c in list(pending.items()):
+                try:
+                    r = await c.get.aio(timeout=0.3)
+                    out[k] = {'ok': True, 's': round(time.time() - t0, 1), 'region': r.get('region')}; del pending[k]
+                except TimeoutError:
+                    pass
+                except Exception as e:
+                    out[k]['err'] = repr(e)[:80]; del pending[k]
+        for k, c in pending.items():                              # nicht gestartete Proben wieder abbestellen
+            try: await c.cancel.aio()
+            except Exception: pass
+        res = {'t': time.time(), 'wait': WAIT, 'gpus': out}
+        try: await gpu_avail.put.aio('last', res)
+        except Exception: pass
+        return dict(res, age=0)
 
     return web

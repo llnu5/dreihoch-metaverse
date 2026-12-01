@@ -40,15 +40,38 @@
   #hd { position:fixed; right:16px; top:16px; height:32px; padding:0 13px; border-radius:99px; font:600 12.5px var(--font); color:var(--label2); cursor:pointer; z-index:4; display:none; }
   #hd.on { background:var(--blue); border-color:var(--blue); color:#fff; }
   #ver { position:fixed; right:8px; bottom:calc(5px + env(safe-area-inset-bottom,0px)); z-index:6; font:500 10px var(--font); color:rgba(255,255,255,.5); text-shadow:0 1px 2px rgba(0,0,0,.8); pointer-events:none; letter-spacing:.2px; }
+  /* Vollbild-Knopf und Info-Anzeige (Verbindung, Karte, Geraet) */
+  #fs { position:fixed; right:16px; top:16px; width:32px; height:32px; padding:0; border-radius:99px; color:var(--label2); cursor:pointer; z-index:4; display:none; align-items:center; justify-content:center; }
+  #fs svg { width:15px; height:15px; }
+  body.has-fs #fs { display:flex; }
+  body.has-fs #hd { right:56px; }
+  #tele { position:fixed; right:10px; bottom:calc(22px + env(safe-area-inset-bottom,0px)); z-index:5; width:168px; box-sizing:border-box; padding:6px 8px 7px; border-radius:10px;
+    background:rgba(6,11,17,.56); border:1px solid rgba(100,210,255,.22); -webkit-backdrop-filter:blur(10px); backdrop-filter:blur(10px);
+    font:500 9.5px/1.55 ui-monospace,"SF Mono",Menlo,Consolas,monospace; color:rgba(190,235,255,.84); letter-spacing:.2px; cursor:pointer; display:none;
+    -webkit-user-select:none; user-select:none; -webkit-tap-highlight-color:transparent; }
+  body.dh-touch #tele { bottom:calc(92px + env(safe-area-inset-bottom,0px)); }
+  #tele canvas { display:block; width:100%; height:28px; margin-bottom:3px; }
+  #tele b { color:#64d2ff; font-weight:600; }
+  #tele-d { margin-top:4px; padding-top:4px; border-top:1px solid rgba(100,210,255,.16); color:rgba(190,235,255,.62); white-space:pre; overflow:hidden; }
+  #tele-d i { font-style:normal; color:rgba(100,210,255,.75); }
+  #tele.closed #tele-d, #tele.closed #tele-gpu { display:none; }
+  /* Kartenwahl: Punkt gruen = dieser Kartentyp startet gerade sofort, rot = keiner frei, orange = wird geprueft */
+  #tele-gpu { display:flex; flex-wrap:wrap; gap:4px; margin-top:6px; }
+  #tele-gpu span { display:inline-flex; align-items:center; gap:4px; padding:2px 6px; border-radius:6px; border:1px solid rgba(100,210,255,.22); color:rgba(190,235,255,.8); }
+  #tele-gpu span.on { background:rgba(100,210,255,.2); border-color:rgba(100,210,255,.65); color:#fff; }
+  #tele-gpu em { width:6px; height:6px; border-radius:50%; background:rgba(160,170,180,.55); }
+  #tele-gpu em.ok { background:#30d158; } #tele-gpu em.no { background:#ff453a; } #tele-gpu em.wait { background:#ff9f0a; animation:pulse .9s ease-in-out infinite; }
   [hidden] { display:none !important; }
 </style>
 </head>
 <body>
 <canvas id="view"></canvas>
 <!-- Versionsnummer: bei JEDER Aenderung an der Seite hochzaehlen (auch PAGE_VERSION unten) -->
-<div id="ver">v59</div>
+<div id="ver">v63</div>
 <div id="title" class="glass">Live from Blender</div>
 <div id="chip" class="glass"><span class="dot"></span><span id="chip-t">Moving</span><b id="chip-n"></b><i id="chip-bar"></i></div>
+<button id="fs" class="glass" type="button" title="Fullscreen" aria-label="Fullscreen"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></button>
+<div id="tele" class="closed" title="Connection and device info"><canvas id="tele-g" width="304" height="56"></canvas><div id="tele-l"></div><div id="tele-d"></div><div id="tele-gpu"></div></div>
 <button id="hd" class="glass" type="button" title="Render the still image at double resolution (sharper, takes longer)">200 %</button>
 <div id="hud" class="glass"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> move &nbsp; <kbd>Q</kbd><kbd>E</kbd> down / up<br>Drag = look around &nbsp; <kbd>1</kbd>–<kbd>4</kbd> speed &nbsp; <kbd>R</kbd> reset</div>
 <div id="card" class="glass">
@@ -59,13 +82,13 @@
   <button id="c-btn" hidden>Reconnect</button>
 </div>
 
-<script src="./config.js?v=4"></script>
+<script src="./config.js?v=5"></script>
 <script src="./gyro.js?v=57"></script>
 <script>
 (() => {
   const pid = new URLSearchParams(location.search).get('p');
   const WS = window.STREAM_WS;
-  const PAGE_VERSION = '59';                 // sichtbar unten rechts; die Cloud meldet ihre eigene Nummer dazu
+  const PAGE_VERSION = '63';                 // sichtbar unten rechts; die Cloud meldet ihre eigene Nummer dazu
   // Zwei Wege: VP = Blender-Viewport wird abgefilmt (schnell, wie lokal); sonst ein Rendervorgang je Bild mit Ueberrand.
   const QS = location.search;
   const VP = !!window.STREAM_WS_VIEW && (/[?&]vp=1(&|$)/.test(QS) || (!!window.STREAM_VIEWPORT_DEFAULT && !/[?&]f12=1(&|$)/.test(QS)));
@@ -219,6 +242,107 @@
     hd = !hd; hdBtn.classList.toggle('on', hd); try { localStorage.setItem('dh_stream_hd', hd ? '1' : '0'); } catch (e) {}
     sendScreen(); sendHd(); stay();
   });
+  // ---- Vollbild (nicht auf dem iPhone: Safari bietet es dort fuer Seiten nicht an)
+  const fsBtn = document.getElementById('fs'), fsRoot = document.documentElement;
+  if (document.fullscreenEnabled || document.webkitFullscreenEnabled) {
+    document.body.classList.add('has-fs');
+    const hold = () => { xrHold = performance.now() + 3000; clearTimeout(reTimer); };          // der Formatwechsel soll nicht neu verbinden
+    fsBtn.addEventListener('click', () => {
+      hold();
+      try {
+        if (document.fullscreenElement || document.webkitFullscreenElement) (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+        else (fsRoot.requestFullscreen || fsRoot.webkitRequestFullscreen).call(fsRoot);
+      } catch (e) {}
+    });
+    document.addEventListener('fullscreenchange', hold); document.addEventListener('webkitfullscreenchange', hold);
+  }
+
+  // ---- Info-Anzeige unten rechts: Bilder je Sekunde, Laufzeit zur Cloud, Datenrate (mit kleinem Verlauf); angetippt auch Karte, Bildgroessen, Netz, Geraet
+  const tele = document.getElementById('tele'), teleL = document.getElementById('tele-l'), teleD = document.getElementById('tele-d');
+  const tg = document.getElementById('tele-g').getContext('2d');
+  let bytesWin = [], rtt = null, srv = {}, lastStill = '', lastView = ''; const fpsHist = [], rttHist = [];
+  try { if (localStorage.getItem('dh_tele') === '1') tele.classList.remove('closed'); } catch (e) {}
+  tele.addEventListener('click', () => { tele.classList.toggle('closed'); if (!tele.classList.contains('closed')) gpuCheck(false); try { localStorage.setItem('dh_tele', tele.classList.contains('closed') ? '0' : '1'); } catch (e) {} teleTick(); });
+  function addBytes(n) { bytesWin.push([performance.now(), n]); }
+  function teleDraw() {
+    const W = 304, H = 56; tg.clearRect(0, 0, W, H);
+    tg.strokeStyle = 'rgba(100,210,255,.14)'; tg.lineWidth = 1; tg.setLineDash([2, 4]);
+    for (const y of [0.5, 28, H - 0.5]) { tg.beginPath(); tg.moveTo(0, y); tg.lineTo(W, y); tg.stroke(); }
+    tg.setLineDash([]);
+    const N = 60, dx = W / (N - 1);
+    const line = (arr, max, color, fill) => {
+      if (arr.length < 2) return;
+      tg.beginPath();
+      arr.forEach((v, i) => { const x = W - (arr.length - 1 - i) * dx, y = H - 2 - Math.min(1, v / max) * (H - 6); if (i) tg.lineTo(x, y); else tg.moveTo(x, y); });
+      tg.strokeStyle = color; tg.lineWidth = 2; tg.stroke();
+      if (fill) { tg.lineTo(W, H); tg.lineTo(W - (arr.length - 1) * dx, H); tg.closePath(); tg.fillStyle = fill; tg.fill(); }
+    };
+    line(fpsHist, 30, 'rgba(100,210,255,.95)', 'rgba(100,210,255,.13)');
+    line(rttHist, 600, 'rgba(255,159,10,.85)', null);
+  }
+  function teleTick() {
+    if (state !== 'live' && state !== 'idle') return;
+    const now = performance.now();
+    bytesWin = bytesWin.filter((b) => now - b[0] < 2000);
+    const mbps = bytesWin.reduce((a, b) => a + b[1], 0) * 8 / 2 / 1e6, fps = vtimes.filter((t) => now - t < 1000).length;
+    fpsHist.push(fps); if (fpsHist.length > 60) fpsHist.shift();
+    rttHist.push(rtt == null ? 0 : rtt); if (rttHist.length > 60) rttHist.shift();
+    tele.style.display = 'block'; teleDraw();
+    teleL.innerHTML = '<b>' + fps + '</b> fps \u00b7 <b>' + (rtt == null ? '\u2013' : Math.round(rtt)) + '</b> ms \u00b7 <b>' + (mbps < 10 ? mbps.toFixed(1) : Math.round(mbps)) + '</b> Mb/s';
+    if (tele.classList.contains('closed')) return;
+    if (!gpuAvailT) gpuCheck(false);                         // Anzeige ist aufgeklappt: einmal die Verfuegbarkeit der Kartentypen holen
+    const c = navigator.connection || navigator.mozConnection || navigator.webkitConnection, ua = navigator.userAgent;
+    const os = (ua.match(/Android|iPhone|iPad|Windows|Mac OS X|CrOS|Linux/) || ['?'])[0].replace('Mac OS X', 'macOS');
+    const br = ua.match(/(Edg|OPR|SamsungBrowser|Firefox|Chrome|CriOS|FxiOS|Version)\/(\d+)/);
+    const brName = br ? ({ Edg: 'Edge', OPR: 'Opera', SamsungBrowser: 'Samsung', CriOS: 'Chrome', FxiOS: 'Firefox', Version: 'Safari' }[br[1]] || br[1]) + ' ' + br[2] : '';
+    const rows = [
+      ['GPU ', (srv.gpu || '?').replace(' Blackwell Server Edition', '').replace('NVIDIA ', '') + (srv.region ? ' \u00b7 ' + srv.region : '')],
+      ['VIEW', (lastView || '\u2013') + (lastStill ? ' \u2192 ' + lastStill : '')],
+      ['NET ', c ? ((c.effectiveType || c.type || '?') + (c.downlink ? ' \u00b7 ' + c.downlink + ' Mb/s' : '') + (c.saveData ? ' \u00b7 saver' : '')) : 'n/a'],
+      ['DEV ', screen.width + '\u00d7' + screen.height + ' @' + (Math.round((window.devicePixelRatio || 1) * 10) / 10) + 'x' + (navigator.hardwareConcurrency ? ' \u00b7 ' + navigator.hardwareConcurrency + 'c' : '') + (navigator.deviceMemory ? ' \u00b7 ' + navigator.deviceMemory + 'GB' : '')],
+      ['SYS ', os + (brName ? ' \u00b7 ' + brName : '')],
+    ];
+    teleD.innerHTML = rows.map((r) => '<i>' + r[0] + '</i> ' + String(r[1]).replace(/[<>&]/g, '')).join('\n');
+  }
+  setInterval(teleTick, 500);
+  setInterval(() => { if (ws && ws.readyState === 1 && (state === 'live' || state === 'idle')) { try { ws.send(JSON.stringify({ t: 'ping', c: performance.now() })); } catch (e) {} } }, 2000);
+
+  // ---- Kartenwahl: AUTO nimmt die naechste freie Karte; die anderen Knoepfe verbinden mit genau einem Kartentyp.
+  // Ob ein Typ gerade frei ist, prueft eine kleine Probe in der Cloud (beim Aufklappen der Anzeige, hoechstens alle 45 s).
+  const GPUS = [['auto', 'AUTO'], ['pro', 'PRO 6000'], ['l40s', 'L40S'], ['a10', 'A10']];
+  const teleG = document.getElementById('tele-gpu');
+  let gpuSel = 'auto', gpuAvail = null, gpuAvailT = 0, gpuFallbackT = null;
+  try { const g = localStorage.getItem('dh_gpu'); if (g && window.STREAM_WS_GPU && window.STREAM_WS_GPU[g]) gpuSel = g; } catch (e) {}
+  function wsUrl() {
+    if (!VP) return WS;
+    const m = window.STREAM_WS_GPU || {};
+    return (gpuSel !== 'auto' && m[gpuSel]) || window.STREAM_WS_VIEW;
+  }
+  function teleGpu() {
+    if (!VP || !window.STREAM_WS_GPU) { teleG.innerHTML = ''; return; }
+    teleG.innerHTML = GPUS.map(([k, label]) => {
+      let dot = '';
+      if (k !== 'auto') { const a = gpuAvail === 'wait' ? 'wait' : (gpuAvail && gpuAvail[k] ? (gpuAvail[k].ok ? 'ok' : 'no') : ''); dot = '<em class="' + a + '"></em>'; }
+      return '<span data-g="' + k + '"' + (k === gpuSel ? ' class="on"' : '') + '>' + dot + label + '</span>';
+    }).join('') + '<span data-g="refresh" title="Check availability again">\u21bb</span>';
+  }
+  function gpuCheck(force) {
+    if (!VP || !window.STREAM_GPU_CHECK) return;
+    if (!force && Date.now() - gpuAvailT < 45000) return;
+    gpuAvailT = Date.now(); gpuAvail = 'wait'; teleGpu();
+    fetch(window.STREAM_GPU_CHECK).then((r) => r.json()).then((j) => { gpuAvail = j.gpus || null; teleGpu(); }).catch(() => { gpuAvail = null; teleGpu(); });
+  }
+  teleG.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const el = e.target.closest('span[data-g]'); if (!el) return;
+    const g = el.getAttribute('data-g');
+    if (g === 'refresh') { gpuCheck(true); return; }
+    if (g === gpuSel) return;
+    gpuSel = g; try { localStorage.setItem('dh_gpu', g); } catch (x) {}
+    teleGpu(); connect();
+  });
+  teleGpu();
+
   function sendPose() {
     if (!ws || ws.readyState !== 1 || !pose) return;
     pseq++; phist.set(pseq, { yaw: pose.yaw, pitch: pose.pitch }); if (phist.size > 240) phist.delete(pseq - 240);
@@ -241,12 +365,21 @@
     setTimeout(() => { if (mine === attempt && state === 'connecting' && !gotStatus) cP.textContent = 'Cloud GPUs are busy right now – still waiting for a free one …'; }, 15000);
     chip.style.display = 'none'; hdBtn.style.display = 'none';
     try { if (ws) ws.close(); } catch (e) {}
-    ws = new WebSocket((VP ? window.STREAM_WS_VIEW : WS) + '?p=' + encodeURIComponent(pid));
+    ws = new WebSocket(wsUrl() + '?p=' + encodeURIComponent(pid));
+    // gewaehlter Kartentyp nicht frei: nach 20 s von selbst die naechste freie Karte nehmen (die Wahl bleibt gespeichert)
+    clearTimeout(gpuFallbackT);
+    if (VP && gpuSel !== 'auto') gpuFallbackT = setTimeout(() => {
+      if (mine !== attempt || state !== 'connecting' || gotStatus) return;
+      const was = (GPUS.find((g) => g[0] === gpuSel) || ['', gpuSel])[1];
+      gpuSel = 'auto'; teleGpu(); connect();
+      cP.textContent = 'No ' + was + ' free right now \u2013 taking the next available card \u2026';
+    }, 20000);
     sessA = cv.width / cv.height; vseq = 0; vshown = 0; vtimes = [];
     ws.binaryType = 'blob';
     ws.onopen = () => sendScreen();
     let parts = [], got = 0;
     ws.onmessage = async (ev) => {
+      if (typeof ev.data !== 'string') addBytes(ev.data.size);
       if (typeof ev.data !== 'string' && VP && hdMeta) {
         // 200-%-Standbild: mehrere Durchgaenge, die hier gemittelt werden
         const m = hdMeta; hdParts.push(ev.data); hdGot += ev.data.size;
@@ -259,7 +392,7 @@
         const old = frame && frame.img;
         frame = { img: acc, m: (vview && typeof m.yaw === 'number') ? Object.assign({ yaw: m.yaw, pitch: m.pitch }, vview) : null }; draw();
         if (gl && old && old !== acc && old.close) old.close();
-        vfinal = true; vlast = performance.now();
+        vfinal = true; vlast = performance.now(); lastStill = acc.width + '\u00d7' + acc.height;
         hdPct = 100 * m.spp / (m.total || m.spp); hdFin = m.level >= m.levels; hdSpp = m.spp; hdQ = m.q || 1; hdSeenT = vlast;
         if (state === 'connecting') show('live');
         chip.style.display = 'flex'; hdBtn.style.display = 'block';
@@ -275,6 +408,7 @@
         const ph = phist.get(q) || sent || pose;
         const old = frame && frame.img; frame = { img: bmp, m: (vview && ph) ? Object.assign({ yaw: ph.yaw, pitch: ph.pitch }, vview) : null }; draw();
         if (gl && old && old.close) old.close();
+        lastView = bmp.width + '\u00d7' + bmp.height;
         const now = performance.now(); vlast = now; vtimes.push(now); while (vtimes.length && now - vtimes[0] > 1000) vtimes.shift();
         if (state === 'connecting') { show('live'); lastSendT = now - 500; }      // ab jetzt zaehlt die Ruhezeit fuer die Statusanzeige
         chip.style.display = 'flex'; hdBtn.style.display = 'block'; vfinal = false;
@@ -303,11 +437,12 @@
       let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
       if (m.t === 'status') { gotStatus = true; if (state === 'connecting') cP.textContent = m.msg; }
       else if (m.t === 'vf') vq = m.q;
+      else if (m.t === 'pong') { if (typeof m.c === 'number') rtt = performance.now() - m.c; }
       else if (m.t === 'hdnone') { if (m.pq === pseq) hdNone = true; }
       else if (m.t === 'hdframe') { hdMeta = m; hdParts = []; hdGot = 0; }
       else if (m.t === 'ready') { if (m.srv) document.getElementById('ver').textContent = 'v' + PAGE_VERSION + ' · cloud ' + m.srv; if (pose) sendPose(); else { pose = m.pose; sent = { yaw: pose.yaw, pitch: pose.pitch, x: pose.x, y: pose.y, z: pose.z }; }
         if (m.bounds) bounds = m.bounds; if (!home) home = Object.assign({}, m.pose);
-        vview = m.oth ? { th: m.th, tv: m.tv, oth: m.oth, otv: m.otv } : null; sendHd(); }      // nach Reconnect an alter Stelle weiter
+        vview = m.oth ? { th: m.th, tv: m.tv, oth: m.oth, otv: m.otv } : null; srv = { gpu: m.gpuname || m.gpu, region: m.region }; lastStill = ''; sendHd(); }      // nach Reconnect an alter Stelle weiter
       else if (m.t === 'frame') meta = m;
       else if (m.t === 'idle') show('idle', 'Still there?', 'The cloud GPU shuts down to save costs.', m.left);
       else if (m.t === 'awake') show('live');

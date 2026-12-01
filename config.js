@@ -16,3 +16,10 @@ window.STREAM_WS = 'wss://linus-36749--dreihoch-stream-live.eu-west.modal.run/ws
 // Stream ueber den Blender-Viewport (schneller, wie lokal). stream.html?...&vp=1 erzwingt ihn, &f12=1 den alten Weg.
 window.STREAM_WS_VIEW = 'wss://linus-36749--dreihoch-stream-view.eu-west.modal.run/ws';
 window.STREAM_VIEWPORT_DEFAULT = true;
+// Kartenwahl im Stream: derselbe Stream mit genau einem Kartentyp, und die Verfuegbarkeits-Probe (siehe cloud/stream_app.py)
+window.STREAM_WS_GPU = {
+  pro: 'wss://linus-36749--dreihoch-stream-view-pro.eu-west.modal.run/ws',
+  l40s: 'wss://linus-36749--dreihoch-stream-view-l40s.eu-west.modal.run/ws',
+  a10: 'wss://linus-36749--dreihoch-stream-view-a10.eu-west.modal.run/ws',
+};
+window.STREAM_GPU_CHECK = 'https://linus-36749--dreihoch-stream-gpus.eu-west.modal.run/';
