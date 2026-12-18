@@ -20,7 +20,7 @@ import Rhino.UI
 import scriptcontext as sc
 import rhinoscriptsyntax as rs
 import System
-import json, uuid, array, struct, os, re, math
+import json, uuid, array, struct, os, re, math, time
 
 import clr
 for r in ['System.Drawing', 'System.Net', 'System.IO.Compression', 'System.IO.Compression.FileSystem']:
@@ -36,7 +36,7 @@ from System.Text import Encoding
 # ---------------------------------------------------------------------------
 #  KONFIG (oeffentliche Keys, RLS-geschuetzt -- identisch zur Web-App)
 # ---------------------------------------------------------------------------
-PLUGIN_VERSION = '2.1'  # bump on every change so the user can see which build is running
+PLUGIN_VERSION = '2.2'  # bump on every change so the user can see which build is running
 SUPABASE_URL = 'https://static.63.89.13.49.clients.your-server.de'   # self-hosted (Hetzner / dreihoch-ops)
 SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoiYW5vbiIsImlzcyI6InN1cGFiYXNlIiwiaWF0IjoxNzkyNDA2NDM4LCJleHAiOjE5NTAwODY0Mzh9.Muyz13I6F-ZRs3Waez3lGAEqtBjM41QZhumgr5A-CSY'
 STORAGE_BASE = SUPABASE_URL + '/storage/v1/object'
@@ -60,6 +60,14 @@ def emit(m):
     if cb:
         try: cb(m)
         except: pass
+
+# Fortschritt bei langen Schleifen: hoechstens ~2x pro Sekunde melden. Jede Meldung laesst das Panel neu zeichnen --
+# ohne sie zeigt Windows bei grossen Modellen minutenlang "Keine Rueckmeldung", obwohl Rhino noch rechnet.
+_LAST_TICK = [0.0]
+def tick(m):
+    t = time.time()
+    if t - _LAST_TICK[0] >= 0.5:
+        _LAST_TICK[0] = t; emit(m)
 
 def open_url(url):
     """Browser oeffnen -- .NET Core/Rhino8 braucht UseShellExecute=True."""
@@ -234,16 +242,38 @@ def layer_name_of(obj):
     try: return sc.doc.Layers[obj.Attributes.LayerIndex].Name
     except: return ''
 
+_MP = {}
+def mesh_params():
+    """Vernetzung fuer Flaechenobjekte = die Render-Mesh-Einstellung des Dokuments (Dokumenteigenschaften > Mesh), also
+    das, was Rhinos gerenderte Ansicht zeigt; ebene Flaechen bleiben einfach (SimplePlanes).
+    NICHT MeshingParameters.Default: die verlangen ein Seitenverhaeltnis von 6:1 und zerlegen lange schmale ebene Flaechen
+    (Fugen, Leisten, Fliesen) in tausende Polygone -- ein Fliesenboden aus 1100 Quadern kam so auf 15 Mio. Polygone und der
+    Export stand minutenlang."""
+    doc = sc.doc
+    try: key = doc.RuntimeSerialNumber
+    except: key = 0
+    mp = _MP.get(key)
+    if mp is None:
+        try: mp = Rhino.Geometry.MeshingParameters.DocumentCurrentSetting(doc)
+        except: mp = None
+        if mp is None:
+            try: mp = Rhino.Geometry.MeshingParameters.QualityRenderMesh
+            except: mp = Rhino.Geometry.MeshingParameters.Default
+        try: mp.SimplePlanes = True
+        except: pass
+        _MP[key] = mp
+    return mp
+
 def _mesh_brep(g):
     out = []
     if isinstance(g, Rhino.Geometry.Brep):
-        ms = Rhino.Geometry.Mesh.CreateFromBrep(g, Rhino.Geometry.MeshingParameters.Default)
+        ms = Rhino.Geometry.Mesh.CreateFromBrep(g, mesh_params())
         if ms:
             for m in ms: out.append(m)
     elif isinstance(g, Rhino.Geometry.Extrusion):
         br = g.ToBrep(True)
         if br:
-            ms = Rhino.Geometry.Mesh.CreateFromBrep(br, Rhino.Geometry.MeshingParameters.Default)
+            ms = Rhino.Geometry.Mesh.CreateFromBrep(br, mesh_params())
             if ms:
                 for m in ms: out.append(m)
     return out
@@ -259,7 +289,7 @@ def meshes_of_object(obj, textured=False):
         if textured:
             rm = obj.GetMeshes(Rhino.Geometry.MeshType.Render)
             if not rm or len(rm) == 0:
-                try: obj.CreateMeshes(Rhino.Geometry.MeshType.Render, Rhino.Geometry.MeshingParameters.Default, False)
+                try: obj.CreateMeshes(Rhino.Geometry.MeshType.Render, mesh_params(), False)
                 except: pass
                 rm = obj.GetMeshes(Rhino.Geometry.MeshType.Render)
             if rm and len(rm) > 0:
@@ -352,7 +382,7 @@ def collect(raw):
     _n = 0
     for obj in objlist:
         _n += 1
-        if _n % 3000 == 0: emit('Collecting geometry ... %d objects, %d meshes' % (_n, stats['meshes']))
+        tick('Collecting geometry ... object %d, %d meshes' % (_n, stats['meshes']))
         # obj.IsValid NICHT als Ausschluss: 3D-Scan-Meshes sind oft "invalid" (offene Kanten),
         # aber einwandfrei renderbar. Ungueltige Breps fallen beim Vernetzen leise raus.
         if obj.Geometry is None: continue
@@ -382,6 +412,42 @@ def collect(raw):
         log('Einheiten skaliert x%.4f -> Meter' % factor)
     return stats, tex_cache
 
+def reduce_meshes(raw, f):
+    """Polygon-Budget: jedes groessere Mesh auf seinen Anteil (Faktor f) reduzieren (kleine Meshes reduzieren = schnell;
+    Riesen-Reduce vermeiden). Parallel auf allen Kernen und in Bloecken, damit zwischendurch der Fortschritt gemeldet wird --
+    ein Mesh nach dem anderen im Hauptthread dauerte bei grossen Modellen viele Minuten ohne jede Rueckmeldung."""
+    jobs = []
+    for r in raw:
+        try:
+            m = r['mesh']; fc = m.Faces.Count
+            if fc > 200:
+                tgt = max(50, int(fc * f))
+                if fc > tgt: jobs.append((m, tgt, fc))
+        except: pass
+    if not jobs: return
+    def one(i):
+        try: jobs[i][0].Reduce(jobs[i][1], True, 10, False)
+        except: pass
+    par = None
+    try:
+        from System.Threading.Tasks import Parallel
+        par = Parallel; act = System.Action[int](one)
+    except: par = None
+    n = len(jobs); total = sum([j[2] for j in jobs]); done = 0; i = 0
+    while i < n:
+        j = i; faces = 0                                  # Block: bis ~400.000 Polygone oder 512 Meshes
+        while j < n and (j == i or (faces + jobs[j][2] <= 400000 and j - i < 512)):
+            faces += jobs[j][2]; j += 1
+        ok = False
+        if par is not None:
+            try: par.For(i, j, act); ok = True
+            except Exception as e:
+                log('Parallel reduce not available (%s) -> one by one' % e); par = None
+        if not ok:
+            for k in range(i, j): one(k)
+        done += faces; i = j
+        tick('Reducing polygons ... %d %%  (%d of %d meshes)' % (int(100.0 * done / total), i, n))
+
 # Meshes nach Material zusammenfuehren (statt 1 Node pro Quell-Mesh) + Polygon-Budget.
 def merge_and_extract(raw):
     # "Unlimited" (budget 0) = WIRKLICH keine Reduktion (volle Aufloesung).
@@ -395,20 +461,14 @@ def merge_and_extract(raw):
     f = (float(budget) / float(total)) if (budget and budget > 0 and total > budget) else 1.0
     if f < 1.0:
         emit('Reducing polygons: %d -> ~%d ...' % (total, budget))
+        reduce_meshes(raw, f)
 
     buckets = {}   # key -> [Mesh, meta]
     n = len(raw); i = 0
     for r in raw:
         i += 1
-        if i % 2000 == 0: emit('Merging by material ... %d/%d' % (i, n))
+        tick('Merging by material ... %d/%d' % (i, n))
         m = r['mesh']
-        if f < 1.0:
-            try:
-                fc = m.Faces.Count
-                if fc > 200:
-                    tgt = max(50, int(fc * f))
-                    if fc > tgt: m.Reduce(tgt, True, 10, False)
-            except: pass
         c = r['color']
         mt = r.get('metal')
         if r.get('vcol'):
