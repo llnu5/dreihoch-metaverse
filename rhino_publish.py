@@ -3,7 +3,7 @@
 #  Dreihoch Metaverse -- Rhino Publish & Manage
 #  Eto panel (project list + versions, 1-click update via .3dm link, start camera,
 #  custom texture mapping). Menu fallback. No external DLL.
-#  Works in Rhino 6, 7 and 8 (IronPython 2.7 / .NET).
+#  Works in Rhino 6, 7, 8 and 9 (IronPython 2.7 / .NET).
 #
 #  Run in Rhino:  _RunPythonScript  ->  this file
 #  (the commands "Publish" and "PublishUpload" are registered automatically)
@@ -36,7 +36,7 @@ from System.Text import Encoding
 # ---------------------------------------------------------------------------
 #  KONFIG (oeffentliche Keys, RLS-geschuetzt -- identisch zur Web-App)
 # ---------------------------------------------------------------------------
-PLUGIN_VERSION = '2.0'   # bump on every change so the user can see which build is running
+PLUGIN_VERSION = '2.1'  # bump on every change so the user can see which build is running
 SUPABASE_URL = 'https://static.63.89.13.49.clients.your-server.de'   # self-hosted (Hetzner / dreihoch-ops)
 SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoiYW5vbiIsImlzcyI6InN1cGFiYXNlIiwiaWF0IjoxNzkyNDA2NDM4LCJleHAiOjE5NTAwODY0Mzh9.Muyz13I6F-ZRs3Waez3lGAEqtBjM41QZhumgr5A-CSY'
 STORAGE_BASE = SUPABASE_URL + '/storage/v1/object'
@@ -1041,6 +1041,17 @@ def register_aliases():
         base = os.path.dirname(p)
         up = os.path.join(base, 'pr85_upload.py')
         al = Rhino.ApplicationSettings.CommandAliasList
+        # Als Plug-in installiert (Paket-Manager): die Befehle kommen aus DreihochMetaverse.rhp. Dann KEINE Aliase anlegen --
+        # ein Alias hat Vorrang vor dem Befehl und zeigt auf den Ordner dieser Paket-Version; nach dem naechsten Update
+        # liefe "Publish" sonst ins Leere. Alte Aliase von uns werden entfernt.
+        if os.path.exists(os.path.join(base, 'DreihochMetaverse.rhp')):
+            for name in ('Publish', 'PublishUpload'):
+                try:
+                    if al.IsAlias(name):
+                        m = (al.GetMacro(name) or '').lower()
+                        if 'rhino_publish.py' in m or 'pr85_upload.py' in m: al.Delete(name)
+                except: pass
+            return
         def setalias(name, macro):
             try:
                 if al.IsAlias(name): al.SetMacro(name, macro)

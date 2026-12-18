@@ -1,6 +1,6 @@
 // Dreihoch Metaverse -- Rhino plug-in (thin wrapper around the Python tools)
 // Registers the commands "Publish" and "PublishUpload" and ships a toolbar.
-// Built for .NET Framework 4.8 against RhinoCommon 6 -> loads in Rhino 6, 7 and 8.
+// Built for .NET Framework 4.8 against RhinoCommon 6 -> loads in Rhino 6, 7, 8 and 9 (tested in Rhino 9.1 / .NET 10).
 using System;
 using System.IO;
 using System.Reflection;

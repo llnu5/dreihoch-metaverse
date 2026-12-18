@@ -3,7 +3,7 @@
 #  Dreihoch Metaverse -- Rhino Publish & Manage
 #  Eto panel (project list + versions, 1-click update via .3dm link, start camera,
 #  custom texture mapping). Menu fallback. No external DLL.
-#  Works in Rhino 6, 7 and 8 (IronPython 2.7 / .NET).
+#  Works in Rhino 6, 7, 8 and 9 (IronPython 2.7 / .NET).
 #
 #  Run in Rhino:  _RunPythonScript  ->  this file
 #  (the commands "Publish" and "PublishUpload" are registered automatically)
@@ -16,6 +16,7 @@
 #   - Manage projects: list / open / link / delete
 # ===========================================================================
 import Rhino
+import Rhino.UI
 import scriptcontext as sc
 import rhinoscriptsyntax as rs
 import System
@@ -35,9 +36,9 @@ from System.Text import Encoding
 # ---------------------------------------------------------------------------
 #  KONFIG (oeffentliche Keys, RLS-geschuetzt -- identisch zur Web-App)
 # ---------------------------------------------------------------------------
-PLUGIN_VERSION = '1.0'
-SUPABASE_URL = 'https://jjeoxzbfsnrnwpooabfw.supabase.co'
-SUPABASE_KEY = 'sb_publishable_l4hAdP8VzaJ23vAPnv3BgA_52LkRXta'
+PLUGIN_VERSION = '2.1'  # bump on every change so the user can see which build is running
+SUPABASE_URL = 'https://static.63.89.13.49.clients.your-server.de'   # self-hosted (Hetzner / dreihoch-ops)
+SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoiYW5vbiIsImlzcyI6InN1cGFiYXNlIiwiaWF0IjoxNzkyNDA2NDM4LCJleHAiOjE5NTAwODY0Mzh9.Muyz13I6F-ZRs3Waez3lGAEqtBjM41QZhumgr5A-CSY'
 STORAGE_BASE = SUPABASE_URL + '/storage/v1/object'
 REST_BASE    = SUPABASE_URL + '/rest/v1'
 WEB_BASE     = 'https://llnu5.github.io/dreihoch-metaverse/'
@@ -47,7 +48,7 @@ JPEG_QUALITY = 85
 
 # Laufzeit-Einstellungen (per Panel gesetzt)
 OPT = {'max_tex': 1024, 'poly_budget': 1000000, 'selected_only': False, 'layers': None,
-       'textures': True, 'materials': True}
+       'textures': True, 'materials': True, 'color_source': 'material'}  # color_source: 'material'|'object'|'vertex'
 DEFAULT_COL = [0.82, 0.82, 0.82]
 
 def log(m): Rhino.RhinoApp.WriteLine('[publish] ' + m)
@@ -134,6 +135,69 @@ def material_color(obj):
         try: c = mat.DiffuseColor; return [c.R/255.0, c.G/255.0, c.B/255.0]
         except: pass
     return [0.8, 0.8, 0.8]
+
+def object_draw_color(obj):
+    """Rhino-Anzeigefarbe des Objekts (loest ByLayer/ByParent/ByObject auf)."""
+    try:
+        c = obj.Attributes.DrawColor(sc.doc)
+        return [c.R/255.0, c.G/255.0, c.B/255.0]
+    except:
+        return material_color(obj)
+
+def display_color(col):
+    """Rhino-Trick: reines/nahezu schwarzes Objekt (meist die Standard-Layerfarbe
+    0,0,0) wird fuer die schattierte Flaeche als helles Grau angezeigt, damit die
+    Geometrie sichtbar bleibt statt als schwarzer Klumpen zu erscheinen. Edges/Linien
+    bleiben in Rhino schwarz - der Viewer zeichnet ohnehin nur Flaechen."""
+    try:
+        if max(col[0], col[1], col[2]) < 0.04:
+            return [DEFAULT_COL[0], DEFAULT_COL[1], DEFAULT_COL[2]]
+    except:
+        pass
+    return col
+
+def material_metal(obj):
+    """Metallisches Material erkennen -> (metalness, roughness, [r,g,b]) oder None.
+    Sonst bleibt das Metall im Browser schwarz, weil ein reines Metall seine Farbe
+    NUR aus der Umgebungsreflexion bezieht. Wir exportieren es als echtes PBR-Metall."""
+    mat = material_of(obj)
+    if not mat: return None
+    # 1) Rhino 7/8: echtes physically-based Material
+    try:
+        pbr = mat.PhysicallyBased
+        if pbr is None:
+            try: mat.ToPhysicallyBased(); pbr = mat.PhysicallyBased
+            except: pbr = None
+        if pbr is not None:
+            mtl = float(pbr.Metallic)
+            if mtl > 0.5:
+                try: rgh = float(pbr.Roughness)
+                except: rgh = 0.3
+                bc = pbr.BaseColor   # Color4f, Komponenten 0..1
+                col = [float(bc.R), float(bc.G), float(bc.B)]
+                # reines Schwarz als Basisfarbe -> auf neutrales Metallgrau anheben
+                if max(col) < 0.04: col = [0.9, 0.9, 0.9]
+                return (mtl, max(0.02, min(1.0, rgh)), col)
+    except: pass
+    # 2) Rhino 6 Fallback: klassische Reflectivity/Glanz
+    try:
+        refl = float(mat.Reflectivity)
+        if refl > 0.5:
+            try:
+                shine = float(mat.Shine); mx = float(Rhino.DocObjects.Material.MaxShine)
+                rgh = max(0.02, 1.0 - (shine / mx if mx > 0 else 0.0))
+            except: rgh = 0.3
+            col = None
+            try:
+                rc = mat.ReflectionColor; col = [rc.R/255.0, rc.G/255.0, rc.B/255.0]
+                if max(col) < 0.04: col = None
+            except: pass
+            if col is None:
+                d = mat.DiffuseColor; col = [d.R/255.0, d.G/255.0, d.B/255.0]
+                if max(col) < 0.04: col = [0.9, 0.9, 0.9]
+            return (refl, rgh, col)
+    except: pass
+    return None
 
 def material_texture(obj):
     """Diffuse-Bitmap-Textur (Texture-Objekt, fuer Dateiname + UVW-Transform)."""
@@ -233,9 +297,10 @@ def collect(raw):
         glass = is_glass_layer(lname); scan = is_scan_layer(lname)
         if not glass and not scan and is_hide_layer(lname):
             stats['hidden'] += 1; return
-        # Textur zuerst (entscheidet, ob Render-Mesh fuer UVs noetig ist)
+        cs = OPT.get('color_source', 'material')   # 'material' | 'object' | 'vertex'
+        # Texturen nur im Material-Modus (entscheidet, ob Render-Mesh fuer UVs noetig ist)
         tex_key = None; tex_obj = None
-        if not glass and OPT.get('textures', True):
+        if cs == 'material' and not glass and OPT.get('textures', True):
             tex_obj = material_texture(obj)
             if tex_obj and tex_obj.FileName:
                 base = os.path.basename(tex_obj.FileName).lower()
@@ -243,11 +308,24 @@ def collect(raw):
                 if tex_cache.get(base): tex_key = base
         meshes = meshes_of_object(obj, tex_key is not None)
         if not meshes: return
-        col = material_color(obj) if OPT.get('materials', True) else DEFAULT_COL
+        # Farbquelle bestimmen
+        col = DEFAULT_COL; metal = None; vcol = False
+        if glass:
+            pass                                   # Glas ueber gmat
+        elif cs == 'vertex':
+            vcol = True                            # Vertex-Farben (COLOR_0) -> weisses Material
+        elif cs == 'object':
+            col = display_color(object_draw_color(obj))   # Rhino-Anzeigefarbe (ByLayer/ByObject), Schwarz -> Hellgrau
+        else:                                      # 'material'
+            col = material_color(obj) if OPT.get('materials', True) else DEFAULT_COL
+            if OPT.get('materials', True) and not tex_key:
+                metal = material_metal(obj)        # (metalness, roughness, [r,g,b]) oder None
+            if metal is None:
+                col = display_color(col)           # schwarzes Diffus-Material ebenfalls aufhellen
         for m in meshes:
             if tex_key and tex_obj is not None: bake_uvw(m, tex_obj)   # Repeat/Offset in UVs backen
             if xform and xform != Rhino.Geometry.Transform.Identity: m.Transform(xform)
-            raw.append({'mesh':m,'grp':'scan' if scan else 'cad','gmat':'glass' if glass else '','tex':tex_key,'color':col})
+            raw.append({'mesh':m,'grp':'scan' if scan else 'cad','gmat':'glass' if glass else '','tex':tex_key,'color':col,'metal':metal,'vcol':vcol})
             stats['meshes'] += 1
             if scan: stats['scan'] += 1
             if glass: stats['glass'] += 1
@@ -275,7 +353,8 @@ def collect(raw):
     for obj in objlist:
         _n += 1
         if _n % 3000 == 0: emit('Collecting geometry ... %d objects, %d meshes' % (_n, stats['meshes']))
-        if not obj.IsValid: continue
+        # obj.IsValid NICHT als Ausschluss: 3D-Scan-Meshes sind oft "invalid" (offene Kanten),
+        # aber einwandfrei renderbar. Ungueltige Breps fallen beim Vernetzen leise raus.
         if obj.Geometry is None: continue
         if sel_ids is not None and str(obj.Id) not in sel_ids: continue
         lname = layer_name_of(obj)
@@ -305,30 +384,50 @@ def collect(raw):
 
 # Meshes nach Material zusammenfuehren (statt 1 Node pro Quell-Mesh) + Polygon-Budget.
 def merge_and_extract(raw):
-    buckets = {}   # key -> [Mesh, meta]
+    # "Unlimited" (budget 0) = WIRKLICH keine Reduktion (volle Aufloesung).
+    # Numerisches Budget = auf diese Face-Zahl reduzieren.
+    budget = OPT['poly_budget']
+    total = 0
     for r in raw:
+        try: total += r['mesh'].Faces.Count
+        except: pass
+    # Reduktionsfaktor PRO OBJEKT (kleine Meshes reduzieren = schnell; Riesen-Reduce vermeiden)
+    f = (float(budget) / float(total)) if (budget and budget > 0 and total > budget) else 1.0
+    if f < 1.0:
+        emit('Reducing polygons: %d -> ~%d ...' % (total, budget))
+
+    buckets = {}   # key -> [Mesh, meta]
+    n = len(raw); i = 0
+    for r in raw:
+        i += 1
+        if i % 2000 == 0: emit('Merging by material ... %d/%d' % (i, n))
+        m = r['mesh']
+        if f < 1.0:
+            try:
+                fc = m.Faces.Count
+                if fc > 200:
+                    tgt = max(50, int(fc * f))
+                    if fc > tgt: m.Reduce(tgt, True, 10, False)
+            except: pass
         c = r['color']
-        if r['tex']:
+        mt = r.get('metal')
+        if r.get('vcol'):
+            key = ('v', r['grp'], r['gmat'])          # Vertex-Farben: alle zusammen (COLOR_0 traegt die Farbe)
+        elif r['tex']:
             key = ('t', r['grp'], r['gmat'], r['tex'])
+        elif mt:
+            key = ('m', r['grp'], int(round(mt[0]*10)), int(round(mt[1]*10)),
+                   (int(round(mt[2][0]*20)), int(round(mt[2][1]*20)), int(round(mt[2][2]*20))))
         else:
             key = ('c', r['grp'], r['gmat'], (int(round(c[0]*20)), int(round(c[1]*20)), int(round(c[2]*20))))
         if key not in buckets: buckets[key] = [Rhino.Geometry.Mesh(), r]
-        buckets[key][0].Append(r['mesh'])
-    budget = OPT['poly_budget']
-    total = sum(b[0].Faces.Count for b in buckets.values())
-    if budget and budget > 0 and total > budget:
-        f = float(budget) / float(total)
-        log('Polygon-Reduktion: %d -> ~%d' % (total, budget))
-        for b in buckets.values():
-            try:
-                tgt = max(50, int(b[0].Faces.Count * f))
-                if b[0].Faces.Count > tgt: b[0].Reduce(tgt, True, 10, False)
-            except: pass
+        buckets[key][0].Append(m)
+
     rends = []
     for (mesh, meta) in buckets.values():
         rr = mesh_to_renderable(mesh, meta)
         if rr: rends.append(rr)
-    log('Zusammengefuehrt: %d Quell-Meshes -> %d Material-Gruppen' % (len(raw), len(rends)))
+    log('Zusammengefuehrt: %d Quell-Meshes -> %d Material-Gruppen (%d Faces)' % (len(raw), len(rends), total))
     return rends
 
 # ---------------------------------------------------------------------------
@@ -342,6 +441,8 @@ def mesh_to_renderable(m, meta):
         if m.Normals.Count != nv: m.Normals.ComputeNormals()
         pos = array.array('f'); nor = array.array('f'); uv = array.array('f')
         has_uv = (m.TextureCoordinates.Count == nv) and (meta['tex'] is not None)
+        want_vcol = bool(meta.get('vcol')) and (m.VertexColors.Count == nv)
+        col = array.array('f') if want_vcol else None
         for i in range(nv):
             v = m.Vertices[i]; pos.append(float(v.X)); pos.append(float(v.Y)); pos.append(float(v.Z))
             if m.Normals.Count == nv:
@@ -350,12 +451,16 @@ def mesh_to_renderable(m, meta):
             if has_uv:
                 t = m.TextureCoordinates[i]; uv.append(float(t.X)); uv.append(1.0 - float(t.Y))
             else: uv.append(0.0); uv.append(0.0)
+            if want_vcol:
+                vc = m.VertexColors[i]
+                col.append(vc.R/255.0); col.append(vc.G/255.0); col.append(vc.B/255.0); col.append(1.0)
         idx = array.array('I')
         for f in range(m.Faces.Count):
             face = m.Faces[f]
             idx.append(face.A); idx.append(face.B); idx.append(face.C)
             if face.IsQuad: idx.append(face.A); idx.append(face.C); idx.append(face.D)
-        r = dict(meta); r.update({'pos':pos,'nor':nor,'uv':uv,'idx':idx,'has_uv':has_uv,'nv':nv})
+        r = dict(meta); r.update({'pos':pos,'nor':nor,'uv':uv,'idx':idx,'has_uv':has_uv,'nv':nv,
+                                  'col':col,'has_vcol':want_vcol})
         return r
     except Exception as e:
         log('mesh_to_renderable: %s' % e); return None
@@ -389,6 +494,12 @@ def build_glb(renderables, tex_cache):
 
     mat_index={}
     def get_material(r):
+        if r.get('has_vcol'):
+            # Vertex-Farben: neutrales weisses Material, COLOR_0 faerbt die Oberflaeche
+            k='vcol'
+            if k not in mat_index:
+                materials.append({'name':'vcol','pbrMetallicRoughness':{'baseColorFactor':[1,1,1,1],'metallicFactor':0.0,'roughnessFactor':0.95},'doubleSided':True}); mat_index[k]=len(materials)-1
+            return mat_index[k]
         if r['gmat']=='glass':
             k='glass'
             if k not in mat_index:
@@ -398,6 +509,12 @@ def build_glb(renderables, tex_cache):
             k='tex:'+r['tex']
             if k not in mat_index:
                 materials.append({'name':r['tex'],'pbrMetallicRoughness':{'baseColorTexture':{'index':img_index[r['tex']]},'baseColorFactor':[1,1,1,1],'metallicFactor':0.0,'roughnessFactor':0.9},'doubleSided':True}); mat_index[k]=len(materials)-1
+            return mat_index[k]
+        mt=r.get('metal')
+        if mt:
+            mc=mt[2]; k='metal:%0.2f_%0.2f_%0.2f_%0.2f'%(mt[0],mt[1],mc[0],mc[1])
+            if k not in mat_index:
+                materials.append({'name':'metal','pbrMetallicRoughness':{'baseColorFactor':[mc[0],mc[1],mc[2],1],'metallicFactor':float(mt[0]),'roughnessFactor':float(mt[1])},'doubleSided':True}); mat_index[k]=len(materials)-1
             return mat_index[k]
         c=r['color']; k='col:%0.2f_%0.2f_%0.2f'%(c[0],c[1],c[2])
         if k not in mat_index:
@@ -419,6 +536,7 @@ def build_glb(renderables, tex_cache):
         a_nor=add_accessor(r['nor'],CF,'VEC3',nv,target=AB)
         attrs={'POSITION':a_pos,'NORMAL':a_nor}
         if r['has_uv']: attrs['TEXCOORD_0']=add_accessor(r['uv'],CF,'VEC2',nv,target=AB)
+        if r.get('has_vcol') and r.get('col'): attrs['COLOR_0']=add_accessor(r['col'],CF,'VEC4',nv,target=AB)
         a_idx=add_accessor(r['idx'],CU,'SCALAR',len(r['idx']),target=EB)
         meshes.append({'primitives':[{'attributes':attrs,'indices':a_idx,'material':get_material(r),'mode':4}]})
         nodes.append({'mesh':len(meshes)-1,'extras':{'grp':r['grp'],'gmat':r['gmat']}})
@@ -490,7 +608,20 @@ def storage_delete(path):
 def capture_camera():
     """Aktive Rhino-Kamera -> Viewer-Szene (Z-up cm -> Meter, rotateX(-90): (x,y,z)->(x,z,-y))."""
     try:
-        vp = sc.doc.Views.ActiveView.ActiveViewport
+        doc = sc.doc
+        # Startkamera = Perspektiv-Ansicht (aktive Ansicht nur, wenn sie selbst perspektivisch ist)
+        active = doc.Views.ActiveView.ActiveViewport
+        vp = active if active.IsPerspectiveProjection else None
+        if vp is None:
+            persp = None
+            for view in doc.Views:
+                v = view.ActiveViewport
+                if v.IsPerspectiveProjection:
+                    if v.Name == 'Perspective':
+                        persp = v; break
+                    if persp is None:
+                        persp = v
+            vp = persp or active
         loc = vp.CameraLocation; d = vp.CameraDirection
         f = Rhino.RhinoMath.UnitScale(sc.doc.ModelUnitSystem, Rhino.UnitSystem.Meters)
         def conv(p): return [round(p.X*f, 4), round(p.Z*f, 4), round(-p.Y*f, 4)]
@@ -517,19 +648,21 @@ def link_get():
         pid = d.Strings.GetValue('pr85_project_id'); name = d.Strings.GetValue('pr85_project_name')
         if pid: return {'id': pid, 'name': name or '?',
                         'budget': d.Strings.GetValue('pr85_budget'), 'tex': d.Strings.GetValue('pr85_tex'),
-                        'layers': d.Strings.GetValue('pr85_layers')}
+                        'layers': d.Strings.GetValue('pr85_layers'),
+                        'cs': d.Strings.GetValue('pr85_cs') or 'material'}
     except: pass
     return None
-def link_set(pid, name, budget, tex, layers_csv):
+def link_set(pid, name, budget, tex, layers_csv, cs='material'):
     d = sc.doc
     try:
         d.Strings.SetString('pr85_project_id', pid); d.Strings.SetString('pr85_project_name', name)
         d.Strings.SetString('pr85_budget', str(budget)); d.Strings.SetString('pr85_tex', str(tex))
         d.Strings.SetString('pr85_layers', layers_csv or '')
+        d.Strings.SetString('pr85_cs', cs or 'material')
     except Exception as e: log('link_set: %s' % e)
 def link_clear():
     d = sc.doc
-    for k in ['pr85_project_id', 'pr85_project_name', 'pr85_budget', 'pr85_tex', 'pr85_layers']:
+    for k in ['pr85_project_id', 'pr85_project_name', 'pr85_budget', 'pr85_tex', 'pr85_layers', 'pr85_cs']:
         try: d.Strings.Delete(k)
         except: pass
 
@@ -552,12 +685,13 @@ def doc_scan_info():
 # ---------------------------------------------------------------------------
 #  Export-Kern (keine Dialoge) -> von Menue UND Panel genutzt
 # ---------------------------------------------------------------------------
-def export_and_upload(name, pid, version, budget, texmax, use_tex, use_mat, existing_settings, status=None):
+def export_and_upload(name, pid, version, budget, texmax, use_tex, use_mat, existing_settings, status=None, color_source='material'):
     def st(m):
         emit(m)
     doc = sc.doc
     OPT['layers'] = None; OPT['poly_budget'] = budget; OPT['max_tex'] = texmax; OPT['selected_only'] = False
     OPT['textures'] = bool(use_tex); OPT['materials'] = bool(use_mat)
+    OPT['color_source'] = color_source if color_source in ('material', 'object', 'vertex') else 'material'
     _PROGRESS[0] = status
     try:
         cam = capture_camera()
@@ -569,8 +703,8 @@ def export_and_upload(name, pid, version, budget, texmax, use_tex, use_mat, exis
         if not renderables: return (False, 'No meshes after merge.', 0, None)
         st('Building GLB ...'); glb = build_glb(renderables, tex_cache)
         st('Compressing (gzip) ...'); gz = gzip_bytes(glb); mb = len(gz) / 1048576.0
-        if mb > 50:
-            return (False, 'File %.1f MB > 50 MB (Supabase Free).\nChoose a smaller budget/texture, or turn textures off.' % mb, mb, None)
+        if mb > 500:
+            return (False, 'File %.1f MB > 500 MB (server limit).\nChoose a smaller budget/texture, or turn textures off.' % mb, mb, None)
         settings = dict(existing_settings) if isinstance(existing_settings, dict) else {}
         if cam: settings['start_camera'] = cam
         path = 'projects/%s/model.glb.gz' % pid
@@ -606,10 +740,11 @@ def quick_update():
             if isinstance(p.get('settings'), dict): existing = p['settings']
             break
     budget, tex = _link_budget_tex(lk)
-    Rhino.RhinoApp.WriteLine('[publish] 1-click update: "%s" -> v%d' % (lk['name'], ver))
-    ok, msg, mb, info = export_and_upload(lk['name'], lk['id'], ver, budget, tex, True, True, existing, None)
+    cs = lk.get('cs', 'material')
+    Rhino.RhinoApp.WriteLine('[publish] 1-click update: "%s" -> v%d (color: %s)' % (lk['name'], ver, cs))
+    ok, msg, mb, info = export_and_upload(lk['name'], lk['id'], ver, budget, tex, True, True, existing, None, color_source=cs)
     if ok:
-        link_set(lk['id'], lk['name'], budget, tex, lk.get('layers', ''))
+        link_set(lk['id'], lk['name'], budget, tex, lk.get('layers', ''), cs)
         if rs.MessageBox('Updated: "%s" v%d (%.1f MB)\n\n%s\n\nOpen in browser?' % (lk['name'], ver, mb, msg), 4, 'Publish') == 6: open_url(msg)
     else:
         rs.MessageBox('Error: ' + msg, 0, 'Publish')
@@ -636,8 +771,8 @@ def do_publish():
     if pick is None: return
     settings = {}
     if pick == NEW:
-        name = rs.GetString('New project name')
-        if not name: return
+        rc, name = Rhino.UI.Dialogs.ShowEditBox('New project', 'Project name:', '', False)
+        if not rc or not name or not name.strip(): return
         name = name.strip(); pid = str(uuid.uuid4()); version = 1
     else:
         p = [x for x in projects if x['name']==pick][0]
@@ -659,8 +794,8 @@ def do_publish():
     log('Building GLB ...'); glb=build_glb(renderables, tex_cache)
     gz=gzip_bytes(glb); mb=len(gz)/1048576.0
     log('Upload size %.1f MB' % mb)
-    if mb > 50:
-        rs.MessageBox('File is %.1f MB > 50 MB (Supabase Free will reject).\nChoose a smaller polygon budget / texture, or turn textures off.' % mb,0,'Too large'); return
+    if mb > 500:
+        rs.MessageBox('File is %.1f MB > 500 MB (server limit).\nChoose a smaller polygon budget / texture, or turn textures off.' % mb,0,'Too large'); return
 
     path='projects/%s/model.glb.gz' % pid
     log('Uploading ...'); err=storage_upload(path, gz, 'application/gzip')
@@ -754,6 +889,13 @@ def show_panel():
     if link0 and link0.get('tex') in TEXSIZES: tex_dd.SelectedIndex = TEXSIZES.index(link0['tex'])
     cb_tex = F.CheckBox(); cb_tex.Text = 'Upload textures'; cb_tex.Checked = True
     cb_mat = F.CheckBox(); cb_mat.Text = 'Upload material colors'; cb_mat.Checked = True
+    # Farb-Quelle: Material/Texturen | Rhino-Objektfarbe | Vertex-Farben (3D-Scans)
+    CS_LABELS = ['Material / textures', 'Object color', 'Vertex colors']
+    CS_VALUES = ['material', 'object', 'vertex']
+    cs_dd = F.DropDown()
+    for it in CS_LABELS: cs_dd.Items.Add(it)
+    cs_dd.SelectedIndex = 0
+    if link0 and link0.get('cs') in CS_VALUES: cs_dd.SelectedIndex = CS_VALUES.index(link0['cs'])
 
     # ---- STATUS / PROGRESS ----
     progress = F.ProgressBar(); progress.Indeterminate = True; progress.Visible = False
@@ -768,6 +910,7 @@ def show_panel():
     def cur_budget():
         v = BUDGETS[budget_dd.SelectedIndex]; return 0 if v == 'Unlimited' else int(v)
     def cur_tex(): return int(TEXSIZES[tex_dd.SelectedIndex])
+    def cur_cs(): return CS_VALUES[cs_dd.SelectedIndex]
 
     def refresh_list():
         S['projects'] = fetch_projects()
@@ -789,11 +932,11 @@ def show_panel():
     def publish_core(name, pid, version):
         set_busy(True); status('Starting ...')
         try:
-            ok, msg, mb, info = export_and_upload(name, pid, version, cur_budget(), cur_tex(), cb_tex.Checked, cb_mat.Checked, existing_settings_for(pid), status)
+            ok, msg, mb, info = export_and_upload(name, pid, version, cur_budget(), cur_tex(), cb_tex.Checked, cb_mat.Checked, existing_settings_for(pid), status, color_source=cur_cs())
         finally:
             set_busy(False)
         if ok:
-            link_set(pid, name, BUDGETS[budget_dd.SelectedIndex], TEXSIZES[tex_dd.SelectedIndex], '')
+            link_set(pid, name, BUDGETS[budget_dd.SelectedIndex], TEXSIZES[tex_dd.SelectedIndex], '', cur_cs())
             refresh_list(); status_lbl.Text = u'✓ Done - "%s" v%d  (%.1f MB)' % (name, version, mb)
             if rs.MessageBox('Published (%.1f MB)!\n\n%s\n\nOpen in browser?' % (mb, msg), 4, 'Publish') == 6: open_url(msg)
             rs.ClipboardText(msg)
@@ -810,8 +953,8 @@ def show_panel():
             if p['id'] == lk['id']: ver = int(p.get('version', 1)) + 1; break
         publish_core(lk['name'], lk['id'], ver)
     def on_new(s, e):
-        name = rs.GetString('New project name')
-        if not name: return
+        rc, name = Rhino.UI.Dialogs.ShowEditBox('New project', 'Project name:', '', False)
+        if not rc or not name or not name.strip(): return
         publish_core(name.strip(), str(uuid.uuid4()), 1)
     def sel_proj():
         i = projlist.SelectedIndex
@@ -827,7 +970,7 @@ def show_panel():
     def on_link(s, e):
         p = sel_proj()
         if p:
-            link_set(p['id'], p['name'], BUDGETS[budget_dd.SelectedIndex], TEXSIZES[tex_dd.SelectedIndex], '')
+            link_set(p['id'], p['name'], BUDGETS[budget_dd.SelectedIndex], TEXSIZES[tex_dd.SelectedIndex], '', cur_cs())
             upd_file_box(); status_lbl.Text = u'Linked to "%s"' % p['name']
     def on_refresh(s, e): refresh_list(); status_lbl.Text = 'List refreshed.'
     def on_admin(s, e): open_url(ADMIN_URL)
@@ -853,6 +996,7 @@ def show_panel():
     g1.AddRow(scan_lbl)
 
     g2 = F.DynamicLayout(); g2.DefaultSpacing = D.Size(8, 6)
+    g2.AddRow(L('Color source'), cs_dd)
     g2.AddRow(L('Polygon budget'), budget_dd)
     g2.AddRow(L('Texture size (px)'), tex_dd)
     g2.AddRow(cb_tex)
@@ -897,6 +1041,17 @@ def register_aliases():
         base = os.path.dirname(p)
         up = os.path.join(base, 'pr85_upload.py')
         al = Rhino.ApplicationSettings.CommandAliasList
+        # Als Plug-in installiert (Paket-Manager): die Befehle kommen aus DreihochMetaverse.rhp. Dann KEINE Aliase anlegen --
+        # ein Alias hat Vorrang vor dem Befehl und zeigt auf den Ordner dieser Paket-Version; nach dem naechsten Update
+        # liefe "Publish" sonst ins Leere. Alte Aliase von uns werden entfernt.
+        if os.path.exists(os.path.join(base, 'DreihochMetaverse.rhp')):
+            for name in ('Publish', 'PublishUpload'):
+                try:
+                    if al.IsAlias(name):
+                        m = (al.GetMacro(name) or '').lower()
+                        if 'rhino_publish.py' in m or 'pr85_upload.py' in m: al.Delete(name)
+                except: pass
+            return
         def setalias(name, macro):
             try:
                 if al.IsAlias(name): al.SetMacro(name, macro)

@@ -3,7 +3,7 @@
 #  Dreihoch Metaverse -- Installer  (run once)
 #  Installs the Publisher into Rhino: copies the scripts into Rhino's scripts
 #  folder and registers the commands  Publish  and  PublishUpload.
-#  Works in Rhino 6, 7 and 8.   Run:  _RunPythonScript  ->  install.py
+#  Works in Rhino 6, 7, 8 and 9.   Run:  _RunPythonScript  ->  install.py
 # ===========================================================================
 import Rhino, System, os, shutil
 import rhinoscriptsyntax as rs
